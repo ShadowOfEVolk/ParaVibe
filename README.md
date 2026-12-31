@@ -5,8 +5,8 @@
 
 **ParaVibe** gives the first player on an empty Half-Life server someone to fight. When a second human enters the match, the bots leave. Spectators can watch without interrupting play. No client mod, model download, API key or inference server required.
 
-> **WoofPlay · Game server hosting**  
-> Want to run your own Half-Life Deathmatch server? Host it on **WoofPlay**, where we playtest ParaVibe on Crossfire.
+> **[WoofPlay · Game server hosting](https://woofplay.gg/)**  
+> Want to run your own Half-Life Deathmatch server? [Host it on **WoofPlay**](https://woofplay.gg/), where we playtest ParaVibe on Crossfire.
 
 ```text
 [42] GPT-5.2-Codex: На сервере кто-то есть. Деплой пошёл.
