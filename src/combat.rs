@@ -61,6 +61,14 @@ const SOUND_TTL: f32 = 1.0;
 const SOUND_LINK_SECS: f32 = 1.5;
 /// Implied speed below this is not usable motion for a sound track.
 const SOUND_MIN_SPEED: f32 = 40.0;
+/// Cells required before an anticipatory (no wallbang plan) charge may start.
+const GAUSS_PRECHARGE_CELLS: f32 = 14.0;
+/// Hard real-time cap on ANY held charge (sound or visible), wall-clock:
+/// past this the charge is cancelled by selecting a non-gauss weapon.
+const GAUSS_CHARGE_MAX_HOLD: f32 = 1.6;
+/// After a sound-driven charge dies unshot, this slot may not trigger a new
+/// anticipatory charge for this long (no repeated charge on the same noise).
+const SOUND_CHARGE_COOLDOWN: f32 = 3.0;
 /// Crossbow: zoom in at least this far out.
 const CROSSBOW_SCOPE_RANGE: f32 = 400.0;
 /// After the zoomed FOV is applied, wait this long before the shot.
@@ -383,6 +391,10 @@ pub struct Combat {
     zoomed_at: f32,
     /// Last scope toggle pulse; keeps the zoom a single pulse.
     scope_pulse_at: f32,
+    /// Real time the current `charge` began (0-spin-up), for the hold cap.
+    charge_started_at: f32,
+    /// (slot, until): no anticipatory charge for this sound slot before.
+    sound_charge_block: Option<(i32, f32)>,
 }
 
 impl Default for Combat {
@@ -411,6 +423,8 @@ impl Default for Combat {
             zoomed: false,
             zoomed_at: f32::NEG_INFINITY,
             scope_pulse_at: f32::NEG_INFINITY,
+            charge_started_at: f32::NEG_INFINITY,
+            sound_charge_block: None,
         }
     }
 }
@@ -474,7 +488,10 @@ impl Combat {
                 "weapon_crowbar",
             ]
         };
-        let egon_ok = input.cells >= GAUSS_MIN_CELLS;
+        // Only a weapon actually carried is a real cancel route: the egon
+        // counts only when it is in the loadout, not merely powered by cells.
+        let egon_ok = input.cells >= GAUSS_MIN_CELLS
+            && input.ammo.iter().any(|a| a.classname == "weapon_egon");
         // (hornetgun regenerates ammo, but is only worth holding when it is
         // already in hand; the fallback lists end at the crowbar)
         order
@@ -552,9 +569,9 @@ impl Combat {
         let mut new_target = false;
         if let Some(t) = input.target {
             if self.seen_entity != Some(t.entity) {
-                // New enemy: reset trigger and any spun-up charge.
+                // New enemy: reset the trigger but TRANSFER any spun-up
+                // charge (anticipatory precharge carries onto acquisition).
                 self.acquired_at = input.now;
-                self.charge = 0.0;
                 new_target = true;
             }
             self.seen_entity = Some(t.entity);
@@ -566,7 +583,6 @@ impl Combat {
         } else if self.seen_entity.is_some() && input.now - self.seen_at > MEMORY_TIME {
             self.seen_entity = None;
             self.gauss.clear();
-            self.charge = 0.0;
         }
         // Trigger/selection discipline needs the enemy visible right now;
         // the memory snapshot only extends aim tracking for MEMORY_TIME.
@@ -636,9 +652,13 @@ impl Combat {
         if self.charge > 0.0 && !engaged && !sound_engaged {
             // Memory expired with the charge still spun up: the only safe
             // cancel is a weapon switch (a switch cancels it in game).
-            self.charge = 0.0;
-            atk.selection = Some(self.fallback(&input, dist));
-            self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+            if sound_strong {
+                // Sound-driven charge died with the track: cooldown the slot.
+                if let Some(s) = self.sound {
+                    self.sound_charge_block = Some((s.slot, input.now + SOUND_CHARGE_COOLDOWN));
+                }
+            }
+            self.cancel_charge(&input, dist, &mut atk);
         }
         if !engaged && !sound_engaged {
             atk.angles = self.aim;
@@ -886,6 +906,26 @@ impl Combat {
         self.select(input, dist)
     }
 
+    /// Drop the current charge by selecting a real, carried non-gauss
+    /// weapon (a switch cancels the in-game spin-up before any release).
+    fn cancel_charge(&mut self, input: &Input, dist: f32, atk: &mut Attack) {
+        self.charge = 0.0;
+        atk.selection = Some(self.fallback(input, dist));
+        self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+    }
+
+    /// Brain-side forget: drop the sound track for `slot` (e.g. the enemy
+    /// died or the slot despawned). Any active charge is left for the next
+    /// tick's normal cancellation path.
+    pub(crate) fn forget_sound(&mut self, slot: i32) {
+        if self.sound.is_some_and(|s| s.slot == slot) {
+            self.sound = None;
+        }
+        if self.sound_charge_block.is_some_and(|(s, _)| s == slot) {
+            self.sound_charge_block = None;
+        }
+    }
+
     /// True while the fused sound track is fresh, repeated and moving.
     fn sound_strong(&self, now: f32) -> bool {
         self.sound.as_ref().is_some_and(|s| {
@@ -933,12 +973,21 @@ impl Combat {
             .as_ref()
             .is_some_and(|s| s.through_wall && s.confidence >= WALLBANG_CONFIDENCE);
         if self.charge > 0.0 {
+            // Hard real-time cap on the hold, valid or anticipatory: past
+            // it the charge is cancelled by a real weapon switch.
+            if input.now - self.charge_started_at >= GAUSS_CHARGE_MAX_HOLD {
+                if let Some(s) = self.sound {
+                    self.sound_charge_block = Some((s.slot, input.now + SOUND_CHARGE_COOLDOWN));
+                }
+                self.cancel_charge(input, 0.0, atk);
+                return;
+            }
             if !good {
-                // Track died / wall became impenetrable mid-spin: cancel by
-                // switching (a switch cancels the charge in game).
-                self.charge = 0.0;
-                atk.selection = Some(self.fallback(input, 0.0));
-                self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+                // Anticipatory hold: credible approach but no wallbang plan
+                // yet. Keep spinning aimed at the track; release still
+                // requires a valid plan, the cap above bounds the hold.
+                self.charge = (self.charge + GAUSS_SPIN_RATE * dt).min(GAUSS_SAFE_CHARGE);
+                atk.buttons |= IN_ATTACK2;
                 return;
             }
             let need = GAUSS_WALL_CHARGE
@@ -959,12 +1008,29 @@ impl Combat {
             }
             return;
         }
-        if !good || err > tolerance {
-            return; // never fire blind, and only spin up once aimed
+        let can_precharge = err <= tolerance
+            && input.cells >= GAUSS_PRECHARGE_CELLS
+            // A real cancel route must exist before we spin up at all.
+            && self.ammo_for(input, self.fallback(input, 0.0)).is_some()
+            && !self.sound_charge_block.is_some_and(|(slot, until)| {
+                input.now < until && self.sound.is_some_and(|s| s.slot == slot)
+            });
+        if good && err <= tolerance {
+            // Valid wallbang plan: the original charged shot.
+            self.charge = GAUSS_SPIN_RATE * 0.016;
+            self.charge_started_at = input.now;
+            atk.buttons |= IN_ATTACK2;
+            self.last_shot_at = input.now;
+            return;
         }
-        self.charge = GAUSS_SPIN_RATE * 0.016;
-        atk.buttons |= IN_ATTACK2;
-        self.last_shot_at = input.now;
+        if can_precharge {
+            // Anticipatory precharge on a fresh repeated moving audible
+            // approach, even without a wallbang plan; never fired blind.
+            self.charge = GAUSS_SPIN_RATE * 0.016;
+            self.charge_started_at = input.now;
+            atk.buttons |= IN_ATTACK2;
+            self.last_shot_at = input.now;
+        }
     }
 
     /// Button pattern for one conventional shot, honoring secondary modes.
@@ -1026,13 +1092,19 @@ impl Combat {
                 .is_some_and(|s| !s.through_wall && s.confidence >= 0.6);
 
         if self.charge > 0.0 {
+            // Hard real-time cap on any held charge, including holds off aim.
+            if input.now - self.charge_started_at >= GAUSS_CHARGE_MAX_HOLD {
+                self.cancel_charge(input, dist, atk);
+                return;
+            }
             // Charge in progress: the beam must stay safe, or abort by
-            // switching weapons (a switch cancels the spin in game).
-            let safe = through_wall || snipe;
+            // switching weapons (a switch cancels the spin in game). A
+            // transferred anticipatory charge releases on a direct visible
+            // LOS shot as well.
+            let direct_visible = visible && plan.as_ref().is_some_and(|s| !s.through_wall);
+            let safe = through_wall || snipe || direct_visible;
             if !safe || err > tolerance * 2.0 {
-                self.charge = 0.0;
-                atk.selection = Some(self.fallback(input, dist));
-                self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+                self.cancel_charge(input, dist, atk);
                 return;
             }
             let need = if through_wall {
@@ -1044,10 +1116,13 @@ impl Combat {
             if self.charge < need.min(GAUSS_SAFE_CHARGE) {
                 self.charge = (self.charge + GAUSS_SPIN_RATE * dt).min(GAUSS_SAFE_CHARGE);
                 atk.buttons |= IN_ATTACK2; // hold to keep charging
-            } else {
-                // Release: fires the charged beam.
+            } else if (through_wall && err <= tolerance) || can_fire {
+                // Release: charged, aimed, reaction window passed.
                 self.charge = 0.0;
                 self.last_shot_at = input.now;
+            } else {
+                // Charged but the trigger gate (reaction/aim) is pending.
+                atk.buttons |= IN_ATTACK2;
             }
             return;
         }
@@ -1058,6 +1133,7 @@ impl Combat {
         if wallbang || snipe {
             // Start spinning up.
             self.charge = GAUSS_SPIN_RATE * 0.016;
+            self.charge_started_at = input.now;
             atk.buttons |= IN_ATTACK2;
             self.last_shot_at = input.now;
             return;
@@ -1345,12 +1421,15 @@ mod tests {
     }
 
     #[test]
-    fn thick_wall_track_aims_but_never_fires() {
+    fn thick_wall_precharge_holds_but_never_fires_and_times_out() {
         let mut c = Combat::default();
         let p = profile(9, 9);
         let mut now = 10.0;
         let mut aimed = false;
-        for i in 0..40 {
+        let mut held = 0usize;
+        let mut hold_started = 0.0f32;
+        let mut cancelled = false;
+        for i in 0..200 {
             now += 0.016;
             let ct = (i % 19 == 0).then(|| {
                 heard_contact(
@@ -1366,12 +1445,160 @@ mod tests {
             let atk = c.step(inp, &p, &Thick);
             aimed |= atk.tracking_sound;
             assert_eq!(
-                atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                atk.buttons & IN_ATTACK,
                 0,
                 "a thick wall is never penetrated blind"
             );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+            } else if held > 0 {
+                // Intentional hold ended: bounded by the real-time cap and
+                // cancelled via a real non-gauss weapon selection.
+                assert!(
+                    atk.selection.is_some_and(|s| s != "weapon_gauss"),
+                    "timeout cancels via non-gauss weapon"
+                );
+                assert!(
+                    now - hold_started < GAUSS_CHARGE_MAX_HOLD + 0.1,
+                    "hold respects the ~1.6s real-time cap"
+                );
+                cancelled = true;
+                break;
+            }
+            if held == 1 {
+                hold_started = now;
+            }
         }
         assert!(aimed, "audio track still steers the aim");
+        assert!(
+            held >= 2,
+            "anticipatory hold behind thick cover, held={held}"
+        );
+        assert!(cancelled, "no permanent hold: cap must cancel the charge");
+    }
+
+    #[test]
+    fn sound_charge_cooldown_blocks_same_sound() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        // Spin an anticipatory charge until the cap cancels it.
+        let mut timed_out = false;
+        let mut held = 0usize;
+        for i in 0..200 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Thick);
+            assert_eq!(atk.buttons & IN_ATTACK, 0, "never a blind primary shot");
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+                continue;
+            }
+            if held > 0 && atk.selection.is_some_and(|s| s != "weapon_gauss") {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(held >= 2, "anticipatory charge must have spun up");
+        assert!(timed_out, "charge must time out before the cooldown test");
+        // Same sound continues: no new anticipatory charge inside the cooldown.
+        let mut rechaged = false;
+        for i in 0..60 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Thick);
+            assert_eq!(
+                atk.buttons & IN_ATTACK2,
+                0,
+                "cooldown prevents a repeated charge on the same sound"
+            );
+            rechaged |= atk.buttons & IN_ATTACK2 != 0;
+        }
+        assert!(!rechaged);
+    }
+
+    #[test]
+    fn precharge_requires_spare_cells_and_a_carried_cancel_weapon() {
+        for (cells, ammo) in [(13.0, &TEST_AMMO[..]), (50.0, &[][..])] {
+            let mut c = Combat::default();
+            for i in 0..100 {
+                let now = 10.0 + i as f32 * 0.01;
+                let mut inp = input(now, 0.0, None, ammo);
+                inp.cells = cells;
+                inp.heard = Some(heard_contact(
+                    3,
+                    Vec3::X * (800.0 - i as f32),
+                    -Vec3::X * 100.0,
+                    now,
+                    Kind::Step,
+                ));
+                assert_eq!(
+                    c.step(inp, &profile(9, 9), &Thick).buttons & (IN_ATTACK | IN_ATTACK2),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_track_cancels_precharge_without_firing() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut held = 0usize;
+        // Precharge behind thick cover on a repeated moving track.
+        for i in 0..40 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Thick);
+            assert_eq!(atk.buttons & IN_ATTACK, 0);
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+            }
+        }
+        assert!(held >= 2, "precharge must start, held={held}");
+        // Track goes stale: the held charge is dropped via a weapon switch,
+        // never released, and no further charge fires on the dead track.
+        let mut now = now + 2.0;
+        for _ in 0..20 {
+            now += 0.016;
+            let atk = c.step(input(now, 0.0, None, &TEST_AMMO), &p, &Thick);
+            assert_eq!(
+                atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                0,
+                "stale track: no charge or shot"
+            );
+        }
     }
 
     #[test]
@@ -1916,14 +2143,9 @@ mod tests {
             }
         }
         assert!(started, "charging should start behind a wall");
-        // The wall closes up: the beam is no longer plannable, abort.
-        let atk = c.step(
-            input(now + 0.016, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
-            &p,
-            &Clear,
-        );
-        // Wallbang gone and the range is too short to snipe: the held charge
-        // must be dropped and the gun switched away.
+        // The wall closes up and the enemy is no longer visible: no plan and
+        // no LOS release path, so the held charge must abort.
+        let atk = c.step(input(now + 0.016, 0.0, None, &TEST_AMMO), &p, &Clear);
         assert_eq!(
             atk.buttons & IN_ATTACK2,
             0,
@@ -1933,6 +2155,59 @@ mod tests {
             atk.selection.is_some_and(|s| s != "weapon_gauss"),
             "abort via weapon switch"
         );
+    }
+
+    #[test]
+    fn precharge_transfers_to_visible_target_and_releases() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut held = 0usize;
+        // Anticipatory precharge behind thick cover (no wallbang plan).
+        for i in 0..40 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Thick);
+            assert_eq!(atk.buttons & IN_ATTACK, 0, "never a blind primary shot");
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+                assert_eq!(atk.selection, None, "precharge must not switch weapons");
+            }
+        }
+        assert!(held >= 2, "precharge must start, held={held}");
+        // The enemy steps into the open: the charge TRANSFERS (no reset, no
+        // switch) and releases as a direct LOS shot once aimed.
+        let mut released = false;
+        let mut transferred = false;
+        for _ in 0..80 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+                &p,
+                &Clear,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                transferred = true;
+                assert_eq!(atk.selection, None, "charge transfer keeps the gauss");
+            } else if transferred {
+                assert_eq!(atk.selection, None, "a switch would cancel the shot");
+                assert_eq!(atk.buttons & IN_ATTACK, 0);
+                released = true;
+                break;
+            }
+        }
+        assert!(transferred, "held charge must carry onto acquisition");
+        assert!(released, "transferred charge releases on safe LOS");
     }
 
     #[test]

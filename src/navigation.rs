@@ -162,6 +162,62 @@ const ORBIT_ESCAPE_TIME: f32 = 3.0;
 /// Chosen explore waypoints stay pinned this long while the way is clear:
 /// re-tracing every frame makes direction flip-flop when rays or A* jump.
 const PIN_TIME: f32 = 0.5;
+/// Witnessed fight activity at or above this keeps a dead-end branch as a
+/// patrol target: fresh activity beats dead-end avoidance.
+const DEAD_ACTIVITY_KEEP: f32 = 0.15;
+/// Seconds between early-turn-back runway checks: never per frame.
+const DEAD_RECHECK: f32 = 1.0;
+/// Longest chain the dead-end walk follows; longer reads as unexplored
+/// frontier, not a terminal corridor.
+const DEAD_CHAIN_CAP: u32 = 48;
+
+/// Walks a corridor from `start` (entered from `prev`; that reverse link is
+/// ignored). `Some(_)` when the walk reaches an observed node with no way
+/// onward but back, without looping or branching; `None` when it hits a
+/// junction, a loop, a longer-than-cap corridor, or a node never observed
+/// outbound (an unknown one-way frontier stays alive).
+fn chain_terminates(adj: &HashMap<u32, Vec<u32>>, start: u32, prev: u32) -> Option<u32> {
+    let (mut cur, mut back) = (start, prev);
+    for _ in 0..DEAD_CHAIN_CAP {
+        let Some(list) = adj.get(&cur) else {
+            return None; // never observed outbound: unknown one-way frontier
+        };
+        let mut next = None;
+        for &n in list {
+            if n == back {
+                continue; // reverse link to the node we came from
+            }
+            if n == start || !adj.get(&n).is_some_and(|links| links.contains(&cur)) {
+                return None; // loop or an unexplored one-way exit
+            }
+            if next.is_some() {
+                return None; // junction: a through route exists
+            }
+            next = Some(n);
+        }
+        let Some(n) = next else {
+            return Some(cur); // observed, but no way onward: terminal
+        };
+        back = cur;
+        cur = n;
+    }
+    None
+}
+
+/// True when `t` lies on a terminal chain off a junction: with at most two
+/// links, some direction walks (ignoring reverse links) to an observed node
+/// with no way onward, without looping. The whole chain downranks, not just
+/// its final node; junctions with 3+ links always keep a through route.
+fn dead_end_target(graph: &Graph, t: u32) -> bool {
+    let adj = graph.adj.borrow();
+    match adj.get(&t) {
+        Some(l) if l.len() <= 2 => l.iter().any(|&p| {
+            adj.get(&p).is_some_and(|links| links.contains(&t))
+                && chain_terminates(&adj, t, p).is_some()
+        }),
+        _ => false, // junction with 3+ links, or unknown outbound: live
+    }
+}
 /// Getting this close to the pinned waypoint counts as arrival: pick fresh.
 const PIN_REACH_SQ: f32 = 48.0 * 48.0;
 
@@ -680,6 +736,39 @@ impl Graph {
     }
 }
 
+impl Route {
+    /// Look beyond the next steering waypoint, but never through a turn or jump.
+    pub(crate) fn straight_runway(&self, graph: &Graph, pos: Vec3, dest: Vec3) -> f32 {
+        let Some(&first) = self.path.get(self.idx) else {
+            return 0.0;
+        };
+        if graph.nodes[first as usize].pos != dest || (dest.z - pos.z).abs() > 18.0 {
+            return 0.0;
+        }
+        let dir = (dest - pos).truncate().normalize_or_zero();
+        let mut reach = (dest - pos).truncate().length();
+        let edges = graph.edges.borrow();
+        for pair in self.path[self.idx..].windows(2) {
+            if !edges.get(&(pair[0], pair[1])).is_some_and(|e| e.flags == 0) {
+                break;
+            }
+            let offset = graph.nodes[pair[1] as usize].pos - pos;
+            let along = offset.truncate().dot(dir);
+            if along <= reach
+                || offset.z.abs() > 18.0
+                || offset.truncate().perp_dot(dir).abs() > 24.0
+            {
+                break;
+            }
+            reach = along;
+            if reach >= 800.0 {
+                break;
+            }
+        }
+        reach
+    }
+}
+
 /// Per-bot navigation state: current route, stuck detection, exploration.
 #[derive(Default)]
 pub struct Route {
@@ -725,6 +814,12 @@ pub struct Route {
     roam_since: f32,
     /// Nodes A* could not reach: bounded blacklist when picking roam targets.
     roam_skip: Vec<u32>,
+    /// Whether the committed roam target lies on a terminal dead-end chain
+    /// (see `dead_end_target`): drives the early turn-back out of the
+    /// corridor instead of walking to its end and back.
+    roam_dead: bool,
+    /// Earliest time the turn-back runway check runs again.
+    dead_gate: f32,
     /// Personal recent-position ring: ~1 Hz samples over RECENT_WINDOW,
     /// drives a decayed "been here lately" penalty in roam and explore.
     recent: [(Vec3, f32); RECENT_SAMPLES],
@@ -765,6 +860,7 @@ impl Route {
         self.idx = 0;
         self.pinned = None;
         self.roam_target = None;
+        self.roam_dead = false;
     }
 
     /// Latch an explore waypoint for PIN_TIME so steering stops dithering.
@@ -1185,6 +1281,53 @@ impl Route {
                 break;
             }
         }
+        // Early turn-back out of a committed patrol whose corridor dead-ends:
+        // when the terminal end is clearly visible ahead along the route and
+        // the branch is empty, reverse toward the junction now instead of
+        // walking to the wall and back. Re-checks are gated, so this neither
+        // scans the graph per frame nor reacquires the same dead target.
+        if goal.is_none()
+            && self.roam_dead
+            // At least one corridor node behind us, so "back" has somewhere
+            // to go: path[idx-1] is where we stand, path[idx-2] is behind.
+            && self.idx >= 2
+            && self.idx < self.path.len()
+            && now >= self.dead_gate
+        {
+            self.dead_gate = now + DEAD_RECHECK;
+            let end_id = *self.path.last().unwrap();
+            // Follow only the direction of travel: walking OUT of a dead end
+            // must never trigger another reversal.
+            let terminal = chain_terminates(
+                &graph.adj.borrow(),
+                self.path[self.idx],
+                self.path[self.idx - 1],
+            );
+            if terminal.is_some_and(|id| {
+                let end = graph.nodes[id as usize].pos;
+                experience.activity(end, now) < DEAD_ACTIVITY_KEEP
+                    && geo
+                        .trace(pos + Vec3::Z * 28.0, end + Vec3::Z * 28.0)
+                        .fraction
+                        >= 0.999
+            }) {
+                let back = graph.nodes[self.path[self.idx - 2] as usize].pos;
+                self.clear_path();
+                if !self.roam_skip.contains(&end_id) {
+                    self.roam_skip.push(end_id);
+                    if self.roam_skip.len() > 4 {
+                        self.roam_skip.remove(0);
+                    }
+                }
+                let back_flat = Vec3::new(back.x - pos.x, back.y - pos.y, 0.0);
+                self.heading = if back_flat.length_squared() > 1.0 {
+                    back_flat.normalize()
+                } else {
+                    Vec3::ZERO
+                };
+                return back;
+            }
+        }
         // After the advance pass the segment being crossed is
         // path[idx-1] -> path[idx]: request its jump while we sit at (or
         // have just left) the takeoff node. This holds across the lining-up
@@ -1334,6 +1477,7 @@ impl Graph {
         }
         let res = self.reservations.borrow();
         let mut best: Option<(f32, u32)> = None;
+        let mut terminal: Option<(f32, u32)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
             let id = i as u32;
             // Cheap reachability/blacklist filters first; personal-history
@@ -1350,7 +1494,8 @@ impl Graph {
             // the direction and personal-history terms below.
             let mut s = age.clamp(0.0, ROAM_STALE_CAP);
             // Witnessed-fight activity makes a zone attractive for patrol.
-            s += ROAM_ACTIVITY_BONUS * xp.map_or(0.0, |x| x.activity(n.pos, now));
+            let activity = xp.map_or(0.0, |x| x.activity(n.pos, now));
+            s += ROAM_ACTIVITY_BONUS * activity;
             let u = n.pos - from;
             let flat = Vec3::new(u.x, u.y, 0.0);
             if flat.length_squared() > 1.0 {
@@ -1397,11 +1542,17 @@ impl Graph {
                 }
             }
             s -= RECENT_VISIT_PENALTY * visits;
-            if best.map_or(true, |(bs, _)| s > bs) {
-                best = Some((s, id));
+            if best.is_none_or(|(bs, _)| s > bs) {
+                if activity < DEAD_ACTIVITY_KEEP && dead_end_target(self, id) {
+                    if terminal.is_none_or(|(bs, _)| s > bs) {
+                        terminal = Some((s, id));
+                    }
+                } else {
+                    best = Some((s, id));
+                }
             }
         }
-        best.map(|(_, id)| id)
+        best.or(terminal).map(|(_, id)| id)
     }
 }
 
@@ -1471,6 +1622,8 @@ impl Route {
             longjump,
             &mut self.roam_scratch,
         )?;
+        self.roam_dead = dead_end_target(graph, t)
+            && xp.activity(graph.nodes[t as usize].pos, now) < DEAD_ACTIVITY_KEEP;
         self.roam_target = Some(t);
         self.roam_since = now;
         // Reserve the target's district for a while so other bots picking a
@@ -1562,6 +1715,27 @@ mod tests {
         for (i, p) in points.iter().enumerate() {
             g.observe(slot, *p, true, false, t0 + i as f32, geo);
         }
+    }
+
+    #[test]
+    fn runway_stops_before_a_turn_or_a_learned_jump() {
+        let mut g = Graph::default();
+        let points = [
+            Vec3::ZERO,
+            Vec3::X * 120.0,
+            Vec3::X * 240.0,
+            Vec3::new(240.0, 120.0, 0.0),
+            Vec3::new(240.0, 240.0, 0.0),
+        ];
+        walk(&mut g, 1, 0.0, &points, &Flat);
+        let route = Route {
+            path: vec![0, 1, 2, 3, 4],
+            idx: 1,
+            ..Route::default()
+        };
+        assert_eq!(route.straight_runway(&g, points[0], points[1]), 240.0);
+        g.edges.borrow_mut().get_mut(&(1, 2)).unwrap().flags = FLAG_JUMP;
+        assert_eq!(route.straight_runway(&g, points[0], points[1]), 120.0);
     }
 
     #[test]
@@ -3018,6 +3192,15 @@ mod tests {
             ],
             &Flat,
         );
+        // The exit leads to a junction, not an empty cul-de-sac.
+        let exit = -450.0 * Vec3::X;
+        walk(
+            &mut g,
+            3,
+            97.0,
+            &[exit, exit + Vec3::Y * 100.0, exit, exit - Vec3::Y * 100.0],
+            &Flat,
+        );
         // Room nodes mildly stale, far node much staler.
         for n in &mut g.nodes[3..7] {
             n.last_visit = 80.0;
@@ -3153,6 +3336,127 @@ mod tests {
         assert!(
             dir.dot(Vec3::X) < 0.5,
             "explore turned away from its own recent region, dir {dir}"
+        );
+    }
+
+    /// Junction J at the origin (3-way: corridor, d-branch, e-ring); a real
+    /// two-way corridor C1..C5 along +X that dead-ends; a through ring
+    /// J -> D1 -> D2 -> F -> E2 -> E1 -> J plus a stub Fa re-walked late so
+    /// only the corridor is stale when patrol picks.
+    fn junction_map() -> Graph {
+        let mut g = Graph::default();
+        let j = Vec3::ZERO;
+        let c: Vec<Vec3> = (1..=5)
+            .map(|i| Vec3::new(100.0 * i as f32, 0.0, 0.0))
+            .collect();
+        let d1 = Vec3::new(0.0, 100.0, 0.0);
+        let d2 = Vec3::new(-100.0, 100.0, 0.0);
+        let f = Vec3::new(-200.0, 100.0, 0.0);
+        let e2 = Vec3::new(-200.0, 0.0, 0.0);
+        let e1 = Vec3::new(-100.0, 0.0, 0.0);
+        let fa = Vec3::new(-300.0, 100.0, 0.0);
+        // Two-way corridor: walk in, then walk back out.
+        let mut there = vec![j];
+        there.extend(c.iter().copied());
+        walk(&mut g, 1, 0.0, &there, &Flat);
+        let mut back = there.clone();
+        back.reverse();
+        walk(&mut g, 2, 20.0, &back, &Flat);
+        // Through ring, walked both ways so every edge is two-way.
+        walk(&mut g, 1, 40.0, &[j, d1, d2, f], &Flat);
+        walk(&mut g, 2, 60.0, &[f, e2, e1, j], &Flat);
+        walk(&mut g, 2, 80.0, &[j, e1, e2, f], &Flat);
+        walk(&mut g, 1, 100.0, &[f, d2, d1, j], &Flat);
+        // Fresh activity on the stub late: the corridor stays the stalest
+        // branch, so plain staleness alone cannot explain avoidance.
+        walk(&mut g, 1, 195.0, &[f, fa], &Flat);
+        walk(&mut g, 2, 197.0, &[f, fa], &Flat);
+        g
+    }
+
+    /// Node ids in `junction_map`: 0 = junction, 1..=5 = dead corridor.
+    #[test]
+    fn patrol_prefers_through_route_over_dead_chain() {
+        let g = junction_map();
+        let xp = crate::experience::Experience::default();
+        let mut r = Route::default();
+        r.roam_node(&g, 0, Vec3::ZERO, 200.0, &xp, false);
+        let t = r.roam_target.expect("picked a roam target");
+        assert!(
+            !(1..=5).contains(&t),
+            "patrol committed to dead corridor node {t}"
+        );
+    }
+
+    #[test]
+    fn loop_chain_is_not_dismissed_as_dead_end() {
+        let mut g = Graph::default();
+        let j = Vec3::ZERO;
+        let ring: Vec<Vec3> = (1..=3)
+            .map(|i| Vec3::new(100.0 * i as f32, 0.0, 0.0))
+            .collect();
+        let mut fwd = vec![j];
+        fwd.extend(ring.iter().copied());
+        walk(&mut g, 1, 0.0, &fwd, &Flat);
+        // Walk the ring both ways around so every edge is two-way.
+        walk(&mut g, 2, 20.0, &[j, ring[2], ring[1], ring[0], j], &Flat);
+        walk(&mut g, 1, 40.0, &[ring[2], j], &Flat);
+        // Nodes 1..=3 form J -> 1 -> 2 -> 3 -> J: every node has a loop way
+        // around, so none may read as a terminal chain.
+        for id in 1..=3 {
+            assert!(!dead_end_target(&g, id), "loop node {id} flagged dead");
+        }
+        let xp = crate::experience::Experience::default();
+        let mut r = Route::default();
+        r.roam_node(&g, 0, Vec3::ZERO, 200.0, &xp, false);
+        let t = r.roam_target.expect("picked a roam target");
+        assert!((1..=3).contains(&t), "loop node {t} avoided anyway");
+    }
+
+    #[test]
+    fn explicit_goal_routes_through_dead_corridor() {
+        let g = junction_map();
+        let mut r = Route::default();
+        let wp = r.steer(
+            &g,
+            Vec3::ZERO,
+            Some(Vec3::new(500.0, 0.0, 0.0)),
+            false,
+            200.0,
+            &Flat,
+        );
+        assert_eq!(
+            wp,
+            Vec3::new(100.0, 0.0, 0.0),
+            "a real goal routes into the corridor regardless"
+        );
+    }
+
+    #[test]
+    fn committed_patrol_turns_back_out_of_visible_dead_end() {
+        let g = junction_map();
+        let mut r = Route::default();
+        // Force the commitment the no-alternative fallback allows: the bot
+        // is already patrolling into the corridor.
+        r.roam_target = Some(5);
+        r.roam_since = 200.0;
+        r.roam_dead = true;
+        let wp1 = r.steer(&g, Vec3::ZERO, None, false, 200.0, &Flat);
+        assert_eq!(
+            wp1,
+            Vec3::new(100.0, 0.0, 0.0),
+            "first leg walks the corridor"
+        );
+        // Halfway in, the terminal end is clearly visible and empty: reverse
+        // toward the junction now instead of walking to the wall and back.
+        let wp2 = r.steer(&g, wp1, None, false, 200.5, &Flat);
+        assert_eq!(wp2, Vec3::ZERO, "turned back toward the junction");
+        // And it does not reacquire the same dead branch afterwards.
+        r.steer(&g, wp2, None, false, 201.0, &Flat);
+        let t = r.roam_target;
+        assert!(
+            !matches!(t, Some(n) if (1..=5).contains(&n)),
+            "reacquired the dead corridor: {t:?}"
         );
     }
 }

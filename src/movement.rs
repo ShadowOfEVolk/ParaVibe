@@ -69,6 +69,7 @@ pub struct Input {
     pub longjump: bool,       // bot has the longjump module
     pub gauss_ready: bool,    // bot may fire a Gauss jump
     pub threat: Option<Vec3>, // enemy origin for combat dodging
+    pub runway: f32,          // known straight run length ahead along the route (0 = unknown)
 }
 
 impl Default for Input {
@@ -86,6 +87,7 @@ impl Default for Input {
             longjump: false,
             gauss_ready: false,
             threat: None,
+            runway: 0.0,
         }
     }
 }
@@ -144,6 +146,46 @@ impl Movement {
         self.lj_cd = LJ_COOLDOWN;
         true
     }
+    /// True when the current route is Gauss-boost eligible: a long, straight,
+    /// clear run (next waypoint chains count via `input.runway`) with spare
+    /// cooldowns and no cheaper longjump. Shared by the boost branch and
+    /// `wants_gauss`; the caller supplies `gauss_ready` where it applies.
+    fn route_boost_ready(&self, input: &Input, geo: &impl Geometry) -> bool {
+        let to_dest = input.destination - input.pos;
+        let flat = Vec3::new(to_dest.x, to_dest.y, 0.0);
+        let dist = flat.length();
+        let dir = if dist > 1e-3 {
+            flat / dist
+        } else {
+            return false;
+        };
+        let vel_flat = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
+        let speed = vel_flat.length();
+        let lj_useful = input.longjump && dist > FLAT_LJ_MIN_DIST;
+        // Waypoint chains: the graph's straight run counts, not just this hop.
+        let leg = dist.max(input.runway);
+        input.on_ground
+            && !input.on_ladder
+            && input.threat.is_none()
+            && self.gauss_charge <= 0.0
+            && self.lj_cd <= 0.0
+            && !lj_useful
+            && self.gauss_route_cd <= 0.0
+            && leg > GAUSS_MIN_DIST
+            && speed >= GAUSS_BOOST_SPEED
+            && vel_flat.dot(dir) / speed.max(1.0) >= BHOP_MIN_COURSE_GAIN
+            && flat_runway(geo, input.pos, dir, input.ducked)
+            && ceiling_clear(geo, input.pos, input.ducked)
+            && safe_gauss_landing(geo, input.pos, dir, input.ducked)
+    }
+
+    /// Route is boost-eligible this frame: the brain should equip the Gauss
+    /// if it is carried but not active. Same eligibility as `step`'s boost
+    /// branch, minus `input.gauss_ready` (the equip must happen first).
+    pub(crate) fn wants_gauss(&self, input: &Input, geo: &impl Geometry) -> bool {
+        self.route_boost_ready(input, geo)
+    }
+
     /// Decide this frame's client command from perception and world geometry.
     pub fn step(&mut self, input: &Input, geo: &impl Geometry) -> Motion {
         let dt = input.dt.max(1e-4);
@@ -494,23 +536,12 @@ impl Movement {
         self.edge_t = 0.0;
         self.edge_dir = 0.0;
 
-        // Occasional route boost: a long, flat, clear leg with spare cooldown
-        // turns a plain run into a Gauss recoil leap. Never on short legs (no
-        // spam) and only when a longjump is unusable or just spent, so the
-        // cheaper LJ keeps priority.
-        let lj_useful = input.longjump && dist > FLAT_LJ_MIN_DIST;
-        let vel_flat = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
-        if input.gauss_ready
-            && self.lj_cd <= 0.0
-            && !lj_useful
-            && self.gauss_route_cd <= 0.0
-            && dist > GAUSS_MIN_DIST
-            && speed >= GAUSS_BOOST_SPEED
-            && vel_flat.dot(dir) / speed.max(1.0) >= BHOP_MIN_COURSE_GAIN
-            && flat_runway(geo, input.pos, dir, input.ducked)
-            && ceiling_clear(geo, input.pos, input.ducked)
-            && safe_gauss_landing(geo, input.pos, dir, input.ducked)
-        {
+        // Occasional route boost: a long, flat, clear leg (or a straight
+        // waypoint chain, via `input.runway`) with spare cooldown turns a
+        // plain run into a Gauss recoil leap. Never on short legs (no spam)
+        // and only when a longjump is unusable or just spent, so the cheaper
+        // LJ keeps priority.
+        if input.gauss_ready && self.route_boost_ready(input, geo) {
             self.gauss_charge = input.dt.max(1e-4);
             self.gauss_route = true;
             self.gauss_aim = input.pos - dir * 80.0 - Vec3::Z * 56.0;
@@ -1884,6 +1915,75 @@ mod tests {
         };
         let m = mv.step(&inp, &ceil);
         assert!(m.aim.is_none(), "low ceiling: no boost");
+    }
+
+    #[test]
+    fn runway_chain_counts_toward_boost_eligibility() {
+        let geo = Mock::flat();
+        // Short hop to the next waypoint (<170), but the straight chain ahead
+        // is long: the parent's known runway makes the leg boost-worthy.
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(150.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        inp.runway = 900.0;
+        assert!(
+            mv.step(&inp, &geo).aim.is_some(),
+            "straight chain runway: boost despite the short hop"
+        );
+        // No known runway -> the short hop alone stays a stroll.
+        let mut mv2 = Movement::default();
+        inp.runway = 0.0;
+        assert!(
+            mv2.step(&inp, &geo).aim.is_none(),
+            "short hop without runway: no boost"
+        );
+        // Runway never overrides the wall check.
+        let mut mv3 = Movement::default();
+        let walled = Mock {
+            floors: vec![(-2000.0, 2000.0, 0.0)],
+            walls: vec![(300.0, 0.0, 72.0)],
+            hazards: vec![],
+        };
+        inp.runway = 900.0;
+        assert!(
+            mv3.step(&inp, &walled).aim.is_none(),
+            "runway must not boost into a wall"
+        );
+    }
+
+    #[test]
+    fn wants_gauss_matches_route_eligibility_ignoring_gauss_ready() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        // Not marked gauss-ready: step would not boost, wants_gauss still asks.
+        assert!(
+            mv.wants_gauss(&inp, &geo),
+            "eligible route requests the equip"
+        );
+        assert!(
+            mv.step(&inp, &geo).aim.is_none(),
+            "step without gauss_ready never boosts"
+        );
+        // Equip now: the same state boosts immediately.
+        inp.gauss_ready = true;
+        assert!(mv.step(&inp, &geo).aim.is_some());
+        // Right after a boost the route cooldown blocks both paths.
+        assert!(!mv.wants_gauss(&inp, &geo), "route cooldown blocks re-ask");
+        // Short stroll: never eligible.
+        let mv2 = Movement::default();
+        inp.destination = Vec3::new(300.0, 0.0, 0.0);
+        assert!(!mv2.wants_gauss(&inp, &geo), "stroll: no equip request");
     }
 
     #[test]

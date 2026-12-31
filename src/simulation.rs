@@ -699,6 +699,48 @@ fn visible_enemy_switches_to_gauss_and_aims() {
 }
 
 #[test]
+fn boost_equips_then_charges_across_short_waypoints() {
+    let geo = Geo { wall: false };
+    let mut graph = Graph::default();
+    for i in 0..=12 {
+        graph.observe(2, Vec3::X * (100.0 * i as f32), true, false, i as f32, &geo);
+    }
+    let mut brain = Brain::default();
+    brain.goal = Some(Vec3::X * 1200.0);
+    let mut bot = me(1, Vec3::ZERO);
+    bot.health = 100.0;
+    bot.weapons |= 1 << WID_GAUSS;
+    bot.ammo[GAUSS_AMMO_SLOT] = 50;
+    bot.velocity = Vec3::X * 265.0;
+    let mut held = 0;
+    for tick in 0..130 {
+        let now = 20.0 + tick as f32 * 0.01;
+        brain.last_strategy = now;
+        let a = brain.tick(&bot, &[], &[], &profile(), &mut graph, now, 0.01, &geo);
+        if tick == 0 {
+            assert_eq!(a.selection, Some("weapon_gauss"));
+            bot.active = WID_GAUSS;
+            bot.clip = -1;
+        }
+        if tick < 50 {
+            assert_eq!(a.buttons & FIRE_BITS, 0);
+        }
+        if a.buttons & combat::IN_ATTACK2 != 0 {
+            held += 1;
+        } else if held > 0 {
+            assert!(held >= 48);
+            assert_ne!(a.buttons & crate::movement::IN_JUMP, 0);
+            assert!(a.angles.y.abs() > 150.0 && a.angles.x > 0.0);
+            return;
+        }
+        bot.pos += bot.velocity * 0.01;
+        bot.eye = bot.pos + Vec3::Z * 28.0;
+        bot.yaw = a.angles.y;
+    }
+    panic!("no recoil jump on a clear straight route");
+}
+
+#[test]
 fn gauss_carrier_selects_gauss_when_enemy_visible() {
     let mut s = Sim::duel(6);
     let players = vec![s.bots[0].player(), s.bots[1].player()];
@@ -1366,6 +1408,9 @@ fn patrols_beyond_local_region_but_grabs_nearby_urgent_health() {
         .map(|i| Vec3::new(i as f32 * 100.0, 0.0, 0.0))
         .collect();
     let mut out_and_back = line.clone();
+    // Through route at the far end: a visible empty stub should be skipped.
+    let far = *line.last().unwrap();
+    out_and_back.extend([far + Vec3::Y * 100.0, far, far - Vec3::Y * 100.0, far]);
     out_and_back.extend(line.iter().rev().skip(1).copied());
     walk(&mut graph, &out_and_back, &mut t, &geo);
     // Fresh home spurs off the origin node.

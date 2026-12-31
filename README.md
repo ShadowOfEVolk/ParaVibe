@@ -96,7 +96,7 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | [Tactics](src/tactics.rs) | Pursue after a hit, flank a camper, break sight to reload or lure a pursuer into an ambush. |
 | [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
 | [Combat](src/combat.rs) | At range the crossbow user waits for the scope to settle. Unscoped bolts need projectile lead. Repeated sounds can support a predicted Tau Cannon shot through a thin wall; a single footstep isn't enough. |
-| [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. The game DLL decides whether a shot actually penetrates. |
+| [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. Bots can start charging before a likely encounter and switch weapons to cancel if the shot never opens up. The game DLL decides whether a shot actually penetrates. |
 
 ### Why a bot goes there
 
@@ -106,7 +106,7 @@ These are competing goals, not a shopping list. Grok favors a fight, Codex puts 
 
 A bot can pause on a newly discovered balcony even before its first kill there. It looks down at visible approaches, shifts attention between sectors and moves on if nobody appears. A noise can turn its head without making it leave the lookout.
 
-Patrols spread out across reachable areas and rotate away from repeated room loops. A recent fight can draw a bot back to a contested area. Bots avoid lava, slime and active damaging `trigger_hurt` volumes, not busy parts of the map. On a long clear run a bot can use Tau Cannon recoil to accelerate. The server needs write access to save what the bots learn between sessions.
+Patrols spread out across reachable areas and rotate away from repeated room loops. A recent fight can draw a bot back to a contested area. Bots avoid lava, slime and active damaging `trigger_hurt` volumes, not busy parts of the map. A bot can draw the Tau Cannon for a recoil jump when several short waypoints form one long, clear run. On patrol, bots prefer through routes to empty dead ends. They can still follow a contact or fetch supplies at the end of a corridor. The server needs write access to save what the bots learn between sessions.
 
 ### What survives a restart
 

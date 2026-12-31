@@ -147,6 +147,7 @@ pub struct Brain {
     movement: Movement,
     last_percept: f32,
     last_strategy: f32,
+    gauss_draw_until: f32,
     /// Most recently *visible* enemy; consumed by the next combat step.
     visible: Option<Player>,
     /// Sight state at the previous strategy tick, to force re-planning.
@@ -193,6 +194,7 @@ impl Default for Brain {
             movement: Movement::default(),
             last_percept: f32::NEG_INFINITY,
             last_strategy: f32::NEG_INFINITY,
+            gauss_draw_until: f32::NEG_INFINITY,
             visible: None,
             had_sight: false,
             last_seen_at: f32::NEG_INFINITY,
@@ -302,6 +304,7 @@ impl Brain {
         self.charger = None;
         self.last_percept = f32::NEG_INFINITY;
         self.last_strategy = f32::NEG_INFINITY;
+        self.gauss_draw_until = f32::NEG_INFINITY;
         self.scan_center = f32::NAN;
         self.life_dead = false;
         // Learned tactics cross lives exactly like Experience does.
@@ -320,6 +323,7 @@ impl Brain {
         self.perception.forget(slot);
         self.tactics.forget(slot);
         self.hearing.forget(slot);
+        self.combat.forget_sound(slot);
         // A freed slot's noises still waiting out their latency are dropped too.
         self.sound_buf.retain(|(_, n)| n.slot != slot);
         self.sight_buf
@@ -481,7 +485,7 @@ impl Brain {
             None
         };
 
-        // ---- steering every frame (personal danger lowers bad edges) ----
+        // ---- steering every frame ----
         let dest = self.route.steer_with_experience(
             graph,
             me.pos,
@@ -511,7 +515,7 @@ impl Brain {
         });
         self.ammo_buf.clear();
         fill_ammo(me, &mut self.ammo_buf);
-        let atk = self.combat.step(
+        let mut atk = self.combat.step(
             combat::Input {
                 now,
                 eye: me.eye,
@@ -628,6 +632,14 @@ impl Brain {
         } else if me.water > 0 {
             self.swim(me, dest, face_yaw)
         } else {
+            let can_boost = !combat_view
+                && react.is_none()
+                && !me.ladder
+                && use_spot.is_none()
+                && atk.selection.is_none()
+                && atk.buttons == 0
+                && me.weapons & (1 << WID_GAUSS) != 0
+                && me.ammo[GAUSS_AMMO_SLOT] >= 10;
             let input = MoveInput {
                 pos: me.pos,
                 velocity: me.velocity,
@@ -656,9 +668,18 @@ impl Brain {
                 // Never charge a movement gauss jump mid-fight or while
                 // checking a heard contact: gate it before the step so the
                 // movement aborts any charge already in progress.
-                gauss_ready: self.gauss_ready(me) && !combat_view && react.is_none(),
+                gauss_ready: can_boost && me.active == WID_GAUSS && now >= self.gauss_draw_until,
+                runway: if can_boost && me.grounded && !self.route.jump_request() {
+                    self.route.straight_runway(graph, me.pos, dest)
+                } else {
+                    0.0
+                },
                 longjump: me.longjump,
             };
+            if can_boost && me.active != WID_GAUSS && self.movement.wants_gauss(&input, geo) {
+                atk.selection = Some("weapon_gauss");
+                self.gauss_draw_until = now + 0.5;
+            }
             let mut m = self.movement.step(&input, geo);
             // Facing away from the travel direction: throttle forward speed
             // so the turn happens before the run (no sprinting backwards).
@@ -806,7 +827,7 @@ impl Brain {
         }
         // Tactical button: face it and press IN_USE; close enough, stop and
         // press instead of walking past it.
-        if let Some(bp) = use_spot.filter(|_| !gauss_jump) {
+        if let Some(bp) = use_spot.filter(|_| !gauss_jump && !combat_view) {
             let ang = angles_from_dir(bp + Vec3::Z * 16.0 - me.eye);
             a.angles = Vec3::new(ang.x, ang.y, 0.0);
             a.buttons |= IN_USE;
@@ -846,14 +867,6 @@ impl Brain {
         let sign = if l >= r { -1.0 } else { 1.0 };
         let block = 1.0 - ahead.fraction;
         sign * CORNER_OFF * block + 8.0 * block * (now * 0.9).sin()
-    }
-
-    fn gauss_ready(&self, me: &Player) -> bool {
-        // The gauss secondary only fires from the gauss itself: a held
-        // crossbow or other weapon must never be "ready" for a recoil jump.
-        me.active == WID_GAUSS
-            && me.weapons & (1 << WID_GAUSS) != 0
-            && me.ammo[GAUSS_AMMO_SLOT] >= 10
     }
 
     /// True while a beam from our eye to the enemy's LAST SEEN point is clear.
