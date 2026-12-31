@@ -57,7 +57,7 @@ unsafe impl Sync for PluginInfo {}
 static INFO: PluginInfo = PluginInfo {
     ifvers: c"5:13".as_ptr(),
     name: c"ParaVibe".as_ptr(),
-    version: c"0.1.0".as_ptr(),
+    version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
     date: c"2026-12-31".as_ptr(),
     author: c"ParaVibe".as_ptr(),
     url: c"https://github.com/ShadowOfEVolk/ParaVibe".as_ptr(),
@@ -199,10 +199,15 @@ const KNOWN_MSGS: [(&str, u8); 8] = [
 /// HLDM weapon id 4 = MP5 (9mmAR); its secondary ammo type is the grenades.
 const MP5_ID: usize = 4;
 
+/// Sentinel ammo type index a weapon may report ("no ammo of this kind");
+/// anything >= MAX_AMMO is invalid or sentinel and must not alias a real index.
+const MAX_AMMO: usize = 32;
+
 #[derive(Default, Clone)]
 struct WeaponDef {
     name: String,
-    ammo1: usize, // ammo type indexes as reported by WeaponList
+    // Raw ammo type indexes as reported by WeaponList (255 = none).
+    ammo1: usize,
     ammo2: usize,
 }
 
@@ -349,11 +354,15 @@ pub fn inventory(slot: i32) -> (u8, i32, [i32; 32]) {
         let inv = &t.invs[slot as usize];
         let mut out = (inv.active, inv.clip, [0i32; 32]);
         if let Some(mp5) = &t.weapons[MP5_ID] {
-            out.2[0] = inv.ammo_type[mp5.ammo2.min(31)];
+            if mp5.ammo2 < MAX_AMMO {
+                out.2[0] = inv.ammo_type[mp5.ammo2];
+            }
         }
         for w in 1..=15usize {
             if let Some(d) = &t.weapons[w] {
-                out.2[w] = inv.ammo_type[d.ammo1.min(31)];
+                if d.ammo1 < MAX_AMMO {
+                    out.2[w] = inv.ammo_type[d.ammo1];
+                }
             }
         }
         out
@@ -401,8 +410,7 @@ const CMD_NAMES: [&CStr; 10] = [
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// GameInit runs once per map; re-registering would stack duplicate
-    /// handlers, so each console command would fire `server::command` twice.
+    /// A plugin loaded after GameInit first sees ServerActivate.
     static CMDS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -445,6 +453,7 @@ unsafe extern "C" fn h_server_activate(
             server::shutdown();
         }
         sh().down.set(false);
+        register_commands();
         // Drop captured game messages from the old level: their slots and
         // message ids do not survive a map change.
         PENDING.with(|p| p.borrow_mut().clear());
@@ -685,14 +694,28 @@ unsafe extern "C" fn h_emit_sound(
         if !entity.is_null() {
             let slot = engine::index(entity);
             if (1..=MAX_SLOT as i32).contains(&slot) {
-                // SAFETY: edict from the engine, server thread.
-                let pos: Vec3 = unsafe { entity.read().v.origin };
+                // SAFETY: edict from the engine, server thread; field read only.
+                let pos: Vec3 = unsafe { (*entity).v.origin };
                 server::sound(slot, pos, volume);
             }
         }
         MRES_IGNORED
     });
     set_mres(mres);
+}
+
+/// PLAYBACK_EVENT origin: HLSDK may pass NULL or g_vecZero as "use emitter
+/// origin"; explicit nonzero origins are kept as-is.
+///
+/// # Safety
+/// `origin` is null or points to 3 readable floats.
+unsafe fn audible_origin(origin: *const f32, fallback: Vec3) -> Vec3 {
+    if origin.is_null() {
+        return fallback;
+    }
+    // SAFETY: caller guarantees 3 readable floats.
+    let v = unsafe { Vec3::from_array([*origin, *origin.add(1), *origin.add(2)]) };
+    if v == Vec3::ZERO { fallback } else { v }
 }
 
 unsafe extern "C" fn h_playback_event(
@@ -727,12 +750,10 @@ unsafe extern "C" fn h_playback_event(
             engine::index(invoker)
         };
         if (1..=MAX_SLOT as i32).contains(&slot) {
-            // SAFETY: invoker/origin from the engine, server thread.
-            let pos: Vec3 = if origin.is_null() {
-                unsafe { invoker.read().v.origin }
-            } else {
-                unsafe { Vec3::from_array([*origin, *origin.add(1), *origin.add(2)]) }
-            };
+            // SAFETY: invoker from the engine, server thread; field read only.
+            let fallback: Vec3 = unsafe { (*invoker).v.origin };
+            // SAFETY: origin points at 3 floats or is null (HLSDK g_vecZero case).
+            let pos: Vec3 = unsafe { audible_origin(origin, fallback) };
             server::sound(slot, pos, fparam1);
         }
         MRES_IGNORED
@@ -826,11 +847,9 @@ fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
             let _flags = r.byte();
             if (1..=MAX_SLOT as i32).contains(&wid) {
                 tbl(|t| {
-                    t.weapons[wid as usize] = Some(WeaponDef {
-                        name,
-                        ammo1: ammo1.min(31),
-                        ammo2: ammo2.min(31),
-                    });
+                    // Keep raw indexes: sentinel 255 means "no ammo here" and
+                    // must not alias a valid slot.
+                    t.weapons[wid as usize] = Some(WeaponDef { name, ammo1, ammo2 });
                 });
             }
         }
@@ -849,8 +868,17 @@ fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
         M_AMMOX | M_AMMOPICKUP => {
             let idx = r.byte().max(0) as usize;
             let count = r.byte();
-            if valid_slot {
-                tbl(|t| t.invs[slot as usize].ammo_type[idx.min(31)] = count);
+            // Sentinel / invalid indexes (255 and other out-of-range) are
+            // ignored so nothing corrupts a real ammo slot.
+            if valid_slot && idx < MAX_AMMO {
+                tbl(|t| {
+                    let inv = &mut t.invs[slot as usize];
+                    if kind == M_AMMOX {
+                        inv.ammo_type[idx] = count; // authoritative absolute reserve
+                    } else {
+                        inv.ammo_type[idx] += count; // pickup delta; AmmoX syncs after
+                    }
+                });
             }
         }
         M_WEAPPICKUP => {
@@ -910,6 +938,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playback_event_origin_fallback() {
+        let fallback = Vec3::new(1.0, 2.0, 3.0);
+        // SAFETY: stack buffers, valid or null pointers.
+        unsafe {
+            assert_eq!(audible_origin(std::ptr::null(), fallback), fallback);
+            let zero = [0.0f32; 3];
+            assert_eq!(audible_origin(zero.as_ptr(), fallback), fallback);
+            let explicit = [9.0f32, 8.0, 7.0];
+            assert_eq!(
+                audible_origin(explicit.as_ptr(), fallback),
+                Vec3::new(9.0, 8.0, 7.0)
+            );
+        }
+    }
+
+    #[test]
     fn parses_real_hldm_messages() {
         TABLE.with(|t| *t.borrow_mut() = Table::new());
         // Wire ids as GoldSrc assigns them is irrelevant: seed our kind map.
@@ -942,6 +986,67 @@ mod tests {
         assert_eq!(inventory(5).0, 4);
         dispatch_message(33, 0, &[1, 4, 17]); // invalid slot: ignored
         assert_eq!(inventory(5).1, 17);
+    }
+
+    #[test]
+    fn ammo_pickup_is_delta_then_ammo_x_is_authoritative() {
+        TABLE.with(|t| *t.borrow_mut() = Table::new());
+        for (id, kind) in [(32, M_WEAPONLIST), (34, M_AMMOX), (35, M_AMMOPICKUP)] {
+            TABLE.with(|t| t.borrow_mut().kinds[id as usize] = kind);
+        }
+        let wl = |name: &[u8], a1: u8, a2: u8, wid: u8| {
+            let mut m = name.to_vec();
+            m.push(0);
+            m.extend_from_slice(&[a1, 100, a2, 10, 3, 1, wid, 0]);
+            m
+        };
+        // MP5 (9mmAR) and the 9mm pistol share ammo type 2; Gauss and Egon
+        // share uranium as ammo type 8. HLDM weapon ids per GoldSrc.
+        dispatch_message(32, 0, &wl(b"weapon_9mmAR", 2, 9, MP5_ID as u8));
+        dispatch_message(32, 0, &wl(b"weapon_glock", 2, 255, 2));
+        dispatch_message(32, 0, &wl(b"weapon_gauss", 8, 255, 9));
+        dispatch_message(32, 0, &wl(b"weapon_egon", 8, 255, 10));
+        dispatch_message(32, 0, &wl(b"weapon_crowbar", 255, 255, 1));
+
+        // AmmoX is the absolute reserve...
+        dispatch_message(34, 5, &[2, 50]);
+        let inv = inventory(5).2;
+        assert_eq!(inv[MP5_ID], 50, "9mm reserve via MP5 primary");
+        assert_eq!(inv[2], 50, "9mm reserve via glock: same ammo type");
+        assert_eq!(inv[0], 0, "no MP5 grenades yet");
+        assert_eq!(
+            inventory(5).2[1],
+            0,
+            "crowbar reports no ammo (255 sentinel)"
+        );
+
+        // ...AmmoPickup is only a delta on top of the current reserve.
+        dispatch_message(35, 5, &[2, 10]);
+        assert_eq!(
+            inventory(5).2[MP5_ID],
+            60,
+            "pickup applied as delta, not clobber"
+        );
+
+        // A follow-up AmmoX sync is authoritative: no double counting.
+        dispatch_message(34, 5, &[2, 53]);
+        let inv = inventory(5).2;
+        assert_eq!(inv[MP5_ID], 53, "AmmoX overwrites pickup, not adds");
+        assert_eq!(inv[2], 53, "shared 9mm type stays consistent for glock");
+
+        // Shared uranium: one AmmoX updates both Gauss and Egon.
+        dispatch_message(34, 5, &[8, 20]);
+        let inv = inventory(5).2;
+        assert_eq!(inv[9], 20, "gauss uranium");
+        assert_eq!(inv[10], 20, "egon uranium (same type)");
+
+        // Sentinel / out-of-range indexes are inert.
+        dispatch_message(34, 5, &[255, 99]);
+        dispatch_message(35, 5, &[255, 99]);
+        dispatch_message(34, 5, &[200, 99]);
+        let inv = inventory(5).2;
+        assert_eq!(inv[MP5_ID], 53, "sentinel index must not corrupt ammo");
+        assert_eq!(inv[31], 0, "255 must not alias slot 31 or 0");
     }
 }
 
@@ -1085,6 +1190,7 @@ pub unsafe extern "C" fn Meta_Detach(_now: c_int, _reason: c_int) -> c_int {
             server::shutdown();
         }
         s.attached.set(false);
+        CMDS.set(false);
         s.mg.set(null_mut());
         s.gamedll.set(null_mut());
         1

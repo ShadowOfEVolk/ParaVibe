@@ -93,10 +93,12 @@ fn enemy(slot: i32, pos: Vec3) -> Player {
 
 const STEP: f32 = 0.015;
 
-/// Advance `frames` ticks, returning the last action.
+/// Advance `frames` ticks, returning the last action. The body applies every
+/// command: the view angles and the wish move (flat, jump bits ignored) —
+/// otherwise the navigator would rightly call a never-moving bot stuck.
 fn run(
     brain: &mut Brain,
-    me: &Player,
+    me: &mut Player,
     players: &[Player],
     items: &[Item],
     now: &mut f32,
@@ -114,6 +116,14 @@ fn run(
             STEP,
             &Geo { wall: true },
         );
+        let y = a.angles.y.to_radians();
+        let fwd = Vec3::new(y.cos(), y.sin(), 0.0);
+        let right = Vec3::new(y.sin(), -y.cos(), 0.0); // GoldSrc +side = right
+        let wish = (fwd * a.forward + right * a.side).clamp_length_max(MAX_SPEED);
+        me.pos += wish * STEP;
+        me.eye = me.pos + Vec3::Z * 32.0;
+        me.yaw = a.angles.y;
+        me.pitch = a.angles.x;
         *now += STEP;
     }
     a
@@ -143,14 +153,14 @@ fn dead_bot_emits_neutral_action() {
 fn aims_only_while_enemy_is_visible() {
     let mut brain = Brain::default();
     let mut now = 0.0;
-    let bot = me(0, Vec3::new(100.0, 0.0, 0.0));
+    let mut bot = me(0, Vec3::new(100.0, 0.0, 0.0));
     let foe = enemy(1, Vec3::new(1100.0, 0.0, 0.0));
     // 9mm fires on a ~0.25s cadence, so scan every frame instead of the last.
     let mut fired = false;
     let mut a = Action::default();
     for _ in 0..100 {
         // 1.5s engaged
-        a = run(&mut brain, &bot, &[foe], &[], &mut now, 1);
+        a = run(&mut brain, &mut bot, &[foe], &[], &mut now, 1);
         fired |= a.buttons & crate::combat::IN_ATTACK != 0;
     }
     // Engaged: aim converged on the enemy straight ahead (+x => yaw ~0).
@@ -164,10 +174,10 @@ fn aims_only_while_enemy_is_visible() {
     // engagement on the stale snapshot is unavoidable. After the next
     // perception tick, silence forever.
     let warm = 8; // > PERCEPTION_DT / STEP
-    let mut moved = run(&mut brain, &bot, &[hidden], &[], &mut now, warm);
+    let mut moved = run(&mut brain, &mut bot, &[hidden], &[], &mut now, warm);
     for _ in warm..200 {
         // 3s, past combat memory
-        moved = run(&mut brain, &bot, &[hidden], &[], &mut now, 1);
+        moved = run(&mut brain, &mut bot, &[hidden], &[], &mut now, 1);
         assert_eq!(
             moved.buttons & crate::combat::IN_ATTACK,
             0,
@@ -176,7 +186,7 @@ fn aims_only_while_enemy_is_visible() {
     }
 
     // Aim holds steady afterwards instead of tracking the hidden enemy.
-    let later = run(&mut brain, &bot, &[hidden], &[], &mut now, 60);
+    let later = run(&mut brain, &mut bot, &[hidden], &[], &mut now, 60);
     assert!(
         (later.angles.y - moved.angles.y).abs() < 10.0,
         "aim drifted {} -> {} while blind",
@@ -197,7 +207,7 @@ fn recharges_at_charger_with_in_use() {
         classname: "func_recharge".into(),
         available: true,
     };
-    let a = run(&mut brain, &bot, &[], &[charger], &mut now, 10);
+    let a = run(&mut brain, &mut bot, &[], &[charger], &mut now, 10);
     assert!(a.buttons & IN_USE != 0, "presses IN_USE at the charger");
     assert_eq!(a.forward, 0.0, "stands still while recharging");
     assert!(
@@ -211,11 +221,11 @@ fn recharges_at_charger_with_in_use() {
 fn forget_drops_enemy_memory() {
     let mut brain = Brain::default();
     let mut now = 0.0;
-    let bot = me(0, Vec3::ZERO);
+    let mut bot = me(0, Vec3::ZERO);
     let foe = enemy(1, Vec3::new(600.0, 0.0, 0.0));
-    run(&mut brain, &bot, &[foe], &[], &mut now, 30);
+    run(&mut brain, &mut bot, &[foe], &[], &mut now, 30);
     brain.forget(1);
-    let a = run(&mut brain, &bot, &[], &[], &mut now, 5);
+    let a = run(&mut brain, &mut bot, &[], &[], &mut now, 5);
     assert_eq!(
         a.buttons & crate::combat::IN_ATTACK,
         0,
@@ -230,14 +240,14 @@ fn swims_in_three_dimensions() {
     bot.water = 2;
     bot.grounded = false;
     // Destination above: swim up.
-    let m = brain.swim(&bot, bot.pos + Vec3::new(0.0, 0.0, 200.0));
+    let m = brain.swim(&bot, bot.pos + Vec3::new(0.0, 0.0, 200.0), 0.0);
     assert!(m.up > 0.0);
     // Destination below: swim down.
-    let m = brain.swim(&bot, bot.pos - Vec3::Z * 200.0);
+    let m = brain.swim(&bot, bot.pos - Vec3::Z * 200.0, 0.0);
     assert!(m.up < 0.0);
     // Near the surface heading up to a close ledge: jump out.
     bot.pos = Vec3::new(0.0, 0.0, 0.0);
-    let m = brain.swim(&bot, bot.pos + Vec3::new(40.0, 0.0, 60.0));
+    let m = brain.swim(&bot, bot.pos + Vec3::new(40.0, 0.0, 60.0), 0.0);
     assert!(
         m.buttons & crate::movement::IN_JUMP != 0,
         "climbs out at the surface"
@@ -248,9 +258,9 @@ fn swims_in_three_dimensions() {
 fn hear_triggers_investigation_toward_sound() {
     let mut brain = Brain::default();
     let mut now = 0.0;
-    let bot = me(0, Vec3::ZERO);
+    let mut bot = me(0, Vec3::ZERO);
     brain.hear(Vec3::new(800.0, 0.0, 0.0), now);
-    let a = run(&mut brain, &bot, &[], &[], &mut now, 30);
+    let a = run(&mut brain, &mut bot, &[], &[], &mut now, 30);
     // Facing +x (default yaw 0), a sound at +x should produce forward motion.
     assert!(
         a.forward > 0.0 || a.buttons & crate::movement::IN_FORWARD != 0,
@@ -263,9 +273,9 @@ fn hear_triggers_investigation_toward_sound() {
 fn per_life_state_resets_on_death() {
     let mut brain = Brain::default();
     let mut now = 0.0;
-    let bot = me(0, Vec3::ZERO);
+    let mut bot = me(0, Vec3::ZERO);
     let foe = enemy(1, Vec3::new(600.0, 0.0, 0.0));
-    run(&mut brain, &bot, &[foe], &[], &mut now, 30);
+    run(&mut brain, &mut bot, &[foe], &[], &mut now, 30);
     let mut dead = bot;
     dead.alive = false;
     let a = brain.tick(
@@ -279,12 +289,42 @@ fn per_life_state_resets_on_death() {
         &Geo { wall: true },
     );
     assert_eq!(a.buttons, 0, "dead frame is neutral");
-    // After respawn the brain resumes ticking with clean timers.
-    let a = run(&mut brain, &bot, &[], &[], &mut now, 20);
+    assert_eq!(a.forward, 0.0, "dead frame moves nothing");
+    assert_eq!(a.side, 0.0, "dead frame moves nothing");
+    assert_eq!(a.angles, Vec3::ZERO, "dead frame is aim neutral");
+    assert!(a.selection.is_none(), "dead frame picks no weapon");
+
+    // After respawn the brain resumes ticking with clean timers: its action
+    // stream must match a fresh Brain that saw the same life, death and
+    // respawn state — nothing stale leaks across the death boundary.
+    let mut fresh = Brain::default();
+    let mut now2 = 0.0;
+    let mut twin = me(0, Vec3::ZERO);
+    run(&mut fresh, &mut twin, &[foe], &[], &mut now2, 30);
+    let mut dead_twin = twin;
+    dead_twin.alive = false;
+    let b = fresh.tick(
+        &dead_twin,
+        &[foe],
+        &[],
+        &profile(),
+        &mut Graph::default(),
+        now2,
+        STEP,
+        &Geo { wall: true },
+    );
+    assert_eq!(b.buttons, 0, "fresh brain's dead frame is neutral too");
+    let a = run(&mut brain, &mut bot, &[], &[], &mut now, 20);
+    let b = run(&mut fresh, &mut twin, &[], &[], &mut now2, 20);
     assert_eq!(
-        a.angles,
-        Vec3::ZERO,
-        "fresh respawn starts with neutral aim"
+        (a.angles, a.forward, a.side, a.buttons, a.selection),
+        (b.angles, b.forward, b.side, b.buttons, b.selection),
+        "respawn matches a fresh Brain on the same state"
+    );
+    assert_eq!(
+        a.buttons & crate::combat::IN_ATTACK,
+        0,
+        "no stale contact after respawn"
     );
 }
 
@@ -348,6 +388,7 @@ struct Bot {
     weapons: u32,
     ammo: [i32; 32],
     clip: i32,
+    active: u8,
     longjump: bool,
     alive: bool,
     brain: Brain,
@@ -371,6 +412,7 @@ impl Bot {
             weapons: 1 << W_GAUSS,
             ammo,
             clip: -1, // gauss has no magazine
+            active: 0,
             longjump: true,
             alive: true,
             brain: Brain::default(),
@@ -393,6 +435,7 @@ impl Bot {
             weapons: 1 << W_9MM,
             ammo,
             clip: 17,
+            active: W_9MM as u8,
             longjump: false,
             alive: true,
             brain: Brain::default(),
@@ -414,6 +457,7 @@ impl Bot {
             weapons: self.weapons,
             ammo: self.ammo,
             clip: self.clip,
+            active: self.active,
             longjump: self.longjump,
             alive: self.alive,
             grounded: true,
@@ -542,6 +586,9 @@ impl Sim {
             let right = Vec3::new(y.sin(), -y.cos(), 0.0); // GoldSrc +side = right
             let wish = (fwd * a.forward + right * a.side).clamp_length_max(MAX_SPEED);
             let b = &mut self.bots[i];
+            if a.selection == Some("weapon_gauss") {
+                b.active = W_GAUSS as u8;
+            }
             b.vel = wish;
             b.pos += wish * dt;
             b.yaw = a.angles.y;
@@ -687,6 +734,159 @@ fn goalless_bot_roams_facing_travel() {
 }
 
 #[test]
+fn investigates_contact_before_loot_and_leaves_after_checking() {
+    let mut brain = Brain::default();
+    let mut now = 0.0;
+    let mut bot = me(0, Vec3::new(-600.0, 0.0, 0.0));
+    bot.health = 100.0;
+    // Ordinary loot off to the side; the fresh contact must outrank it.
+    let battery_pos = Vec3::new(-300.0, -500.0, 0.0);
+    let battery = Item {
+        id: 2,
+        pos: battery_pos,
+        classname: "item_battery".into(),
+        available: true,
+    };
+    let items = [battery];
+    let contact = Vec3::new(-200.0, 0.0, 0.0);
+
+    // 1. Enemy visible: engage.
+    let foe = enemy(1, contact);
+    let stationary =
+        |brain: &mut Brain, bot: &mut Player, players: &[Player], now: &mut f32, frames| {
+            let mut a = Action::default();
+            for _ in 0..frames {
+                a = brain.tick(
+                    bot,
+                    players,
+                    &items,
+                    &profile(),
+                    &mut Graph::default(),
+                    *now,
+                    STEP,
+                    &Geo { wall: true },
+                );
+                bot.yaw = a.angles.y;
+                bot.pitch = a.angles.x;
+                *now += STEP;
+            }
+            a
+        };
+    stationary(&mut brain, &mut bot, &[foe], &mut now, 30);
+
+    // 2. Enemy gone, sounds keep firing near the last-seen spot: walk to the
+    //    contact (yaw ~ 0) instead of peeling off to the battery, and keep
+    //    heading there while the sound source jitters.
+    let during = |brain: &mut Brain, bot: &mut Player, _: &[Item], now: &mut f32| {
+        stationary(brain, bot, &[], now, 40)
+    };
+    let mut a = during(&mut brain, &mut bot, &items, &mut now);
+    assert_eq!(
+        a.buttons & crate::combat::IN_ATTACK,
+        0,
+        "no trigger without vision"
+    );
+    assert!(
+        a.angles.y.abs() < 30.0,
+        "walks to the contact, yaw {}",
+        a.angles.y
+    );
+    for dy in [-80.0f32, 60.0, -40.0, 90.0] {
+        brain.hear(Vec3::new(contact.x, dy, 0.0), now);
+        a = during(&mut brain, &mut bot, &items, &mut now);
+        assert!(
+            a.angles.y.abs() < 30.0,
+            "sound churn must not turn the bot around, yaw {}",
+            a.angles.y
+        );
+    }
+
+    // 3. Arrive at the contact: the spot counts as checked, and the bot
+    //    leaves for the battery instead of orbiting the empty spot.
+    bot.pos = Vec3::new(-260.0, 0.0, 0.0);
+    bot.eye = bot.pos + Vec3::Z * 32.0;
+    a = during(&mut brain, &mut bot, &items, &mut now);
+    let to_battery = yaw_to(bot.pos, battery_pos);
+    assert!(
+        angle_diff(a.angles.y, to_battery).abs() < 30.0,
+        "leaves toward the battery after the check, yaw {} vs {}",
+        a.angles.y,
+        to_battery
+    );
+    // No new contact near the checked spot: no walk-back.
+    for _ in 0..4 {
+        brain.hear(Vec3::new(contact.x + 60.0, 40.0, 0.0), now);
+        a = during(&mut brain, &mut bot, &items, &mut now);
+        assert!(
+            angle_diff(a.angles.y, to_battery).abs() < 30.0,
+            "never returns to the inspected point, yaw {}",
+            a.angles.y
+        );
+    }
+}
+
+/// Long regression: an enemy engages, then vanishes behind a wall. The bot
+/// must stop firing past COMBAT_MEMORY, keep walking forward along its
+/// route, and NOT orbit the stale last-seen spot (net travel, yaw ~ travel).
+#[test]
+fn vanished_enemy_ends_pursuit_and_bot_walks_forward() {
+    let mut s = Sim::duel(21);
+    // A pistol cannot deliberately shoot through the wall like a gauss can.
+    s.bots[0] = Bot::nine_mm(1, s.bots[0].pos);
+    let engagement = s.run(40);
+    assert!(
+        engagement
+            .iter()
+            .any(|f| f.bots[0].buttons & FIRE_BITS != 0),
+        "sanity: fired while visible"
+    );
+    // The enemy disappears: dead (perception skips it) and walled off.
+    s.bots[1].alive = false;
+    s.wall = true;
+    let vanished_at = s.now;
+    let frames = s.run(360); // 18 s: well past COMBAT_MEMORY and search memory
+
+    // No trigger at any point after vision was lost.
+    assert!(
+        frames.iter().all(|f| f.bots[0].buttons & FIRE_BITS == 0),
+        "never fires at a vanished enemy"
+    );
+
+    // Combat memory expiry actually releases the brain: past COMBAT_MEMORY
+    // no frame may still chase the old enemy position.
+    let memory_frames = frames
+        .iter()
+        .filter(|f| f.now - vanished_at > super::COMBAT_MEMORY)
+        .count();
+    assert!(memory_frames > 200, "runs long past combat memory");
+
+    // Not an orbit: net displacement over the blind stretch is real travel.
+    let start = frames.first().unwrap().bots[0].pos;
+    let end = frames.last().unwrap().bots[0].pos;
+    let net = (end - start).length();
+    assert!(net > 200.0, "travels onward, net {}", net);
+
+    // Compare each command with its own displacement, including turns.
+    for w in frames
+        .windows(2)
+        .filter(|w| w[1].now - vanished_at > super::COMBAT_MEMORY)
+    {
+        let from = w[0].bots[0].pos;
+        let to = w[1].bots[0].pos;
+        if from == to {
+            continue;
+        }
+        let travel = yaw_to(from, to);
+        assert!(
+            angle_diff(w.last().unwrap().bots[0].yaw, travel).abs() < 60.0,
+            "walks where it faces, yaw {} vs travel {}",
+            w.last().unwrap().bots[0].yaw,
+            travel
+        );
+    }
+}
+
+#[test]
 #[ignore = "perf"]
 fn bench_duel_2000_ticks() {
     use std::time::Instant;
@@ -701,5 +901,197 @@ fn bench_duel_2000_ticks() {
         "duel: 2000 ticks in {:?} ({:.1} ns/tick)",
         elapsed,
         elapsed.as_nanos() as f64 / 2000.0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Experience-driven goals: learned firing positions, personal danger,
+// per-life reset, and smooth non-combat turning.
+// ---------------------------------------------------------------------------
+
+/// 100 Hz drive loop with a static body, measuring emitted commands. The
+/// body never moves, but its view is fed back: the client applies the
+/// angles of every command it sends.
+fn run_hz100(brain: &mut Brain, bot: &mut Player, now: &mut f32, frames: usize) -> Vec<Action> {
+    (0..frames)
+        .map(|_| {
+            let a = brain.tick(
+                bot,
+                &[],
+                &[],
+                &profile(),
+                &mut Graph::default(),
+                *now,
+                0.01,
+                &Geo { wall: false },
+            );
+            bot.yaw = a.angles.y;
+            bot.pitch = a.angles.x;
+            *now += 0.01;
+            a
+        })
+        .collect()
+}
+
+#[test]
+fn reverse_goal_turns_smoothly_at_100hz() {
+    let mut brain = Brain::default();
+    let mut now = 50.0;
+    // Facing +x (yaw 0); a sound (investigation goal) lands behind at -x.
+    brain.hear(Vec3::new(-600.0, 0.0, 0.0), now);
+    let mut still = me(0, Vec3::ZERO);
+    let frames = run_hz100(&mut brain, &mut still, &mut now, 60);
+    // No instant flip: every frame turns at most the rate limit (540°/s
+    // at 100 Hz = 5.4°/frame, + slack).
+    let mut prev = 0.0f32;
+    for (i, a) in frames.iter().enumerate() {
+        if i == 0 {
+            prev = a.angles.y;
+            continue;
+        }
+        let step = angle_diff(prev, a.angles.y);
+        assert!(
+            step.abs() <= 5.5,
+            "frame {i} yaw jumped {}° in one 10 ms tick",
+            step
+        );
+        prev = a.angles.y;
+    }
+    // Facing away for the first stretch: forward drive is throttled to a
+    // crawl until the view has swung around (no sprinting backwards).
+    assert!(
+        frames[5].forward.abs() < 40.0,
+        "forward while facing away: {}",
+        frames[5].forward
+    );
+    // ...but the turn completes well inside the half second: no dead end.
+    let final_err = angle_diff(frames[59].angles.y, 180.0);
+    assert!(
+        final_err.abs() < 15.0,
+        "yaw {} never reached ~180",
+        frames[59].angles.y
+    );
+}
+
+#[test]
+fn repeated_hurts_on_own_position_raise_danger_and_push_goal_away() {
+    let mut brain = Brain::default();
+    let mut now = 50.0;
+    let spot = Vec3::new(500.0, 0.0, 0.0);
+    let mut bot = me(0, spot);
+    // Opponents repeatedly kill us at our own position.
+    for _ in 0..6 {
+        brain.experience_mut().hurt(spot, 60.0);
+    }
+    run(&mut brain, &mut bot, &[], &[], &mut now, 100); // ~1.5 s of visiting it
+    let danger = brain.experience().danger(spot);
+    assert!(danger > 50.0, "danger at punished spot: {danger}");
+    let goal = brain.goal;
+    assert!(
+        goal.map_or(true, |g| g.distance(spot) > 128.0),
+        "goal {:?} still sits on the punished spot",
+        goal
+    );
+}
+
+#[test]
+fn learned_position_holds_scans_then_leaves_when_empty() {
+    let hold = Vec3::new(300.0, 200.0, 0.0);
+    let seen_at = Vec3::new(900.0, 400.0, 0.0);
+    let mut s = Sim::alone(7, Vec3::new(-200.0, -100.0, 0.0));
+    let t0 = Sim::now_at();
+    // A firing position where we repeatedly scored kills with sight of foes.
+    {
+        let b = &mut s.bots[0].brain;
+        for i in 0..4 {
+            b.experience_mut().sight(hold, seen_at, t0 + i as f32);
+            b.experience_mut().kill(hold);
+        }
+    }
+    let mut last_goal = None;
+    let mut arrived_at = None;
+    let mut jumped = false;
+    let mut yaw_samples = Vec::new();
+    for _ in 0..400 {
+        s.step();
+        let goal = s.bots[0].brain.goal;
+        last_goal = goal;
+        if s.bots[0].pos.distance(hold) < 48.0 && arrived_at.is_none() {
+            arrived_at = Some(s.now);
+        }
+        if let Some(t_arr) = arrived_at {
+            if s.now - t_arr < 3.0 {
+                yaw_samples.push(s.bots[0].yaw);
+                if s.bots[0].buttons & crate::movement::IN_JUMP != 0 {
+                    jumped = true;
+                }
+            }
+        }
+    }
+    // Drove to the learned firing position...
+    assert!(
+        arrived_at.is_some(),
+        "never targeted the learned position, goal {last_goal:?}"
+    );
+    // ...held it with a natural look-around scan (yaw swings) and no hopping.
+    if !yaw_samples.is_empty() {
+        let lo = yaw_samples.iter().cloned().fold(f32::INFINITY, f32::min);
+        let hi = yaw_samples
+            .iter()
+            .cloned()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let scanned = hi - lo;
+        assert!(scanned > 15.0, "no scan while holding: {scanned}°");
+        assert!(!jumped, "hopped while holding position");
+    }
+    // Empty position (no rewards for the whole hold) is dropped by ~10 s.
+    let goal = last_goal;
+    assert!(
+        goal.map_or(true, |g| g.distance(hold) > 64.0),
+        "still parked on the empty position after 20 s: {goal:?}"
+    );
+}
+
+#[test]
+fn respawn_adapts_goals_and_keeps_experience() {
+    let punished = Vec3::new(-400.0, 0.0, 0.0);
+    let mut brain = Brain::default();
+    let mut now = 50.0;
+    let mut bot = me(0, Vec3::new(400.0, 0.0, 0.0));
+    let foe = enemy(1, Vec3::new(500.0, 0.0, 0.0));
+    for _ in 0..4 {
+        brain.experience_mut().hurt(punished, 70.0);
+    }
+    run(&mut brain, &mut bot, &[foe], &[], &mut now, 60); // engaged life
+    let danger_before = brain.experience().danger(punished);
+    // Die: transient target, combat memory and stale goal must clear.
+    let mut dead = bot;
+    dead.alive = false;
+    brain.tick(
+        &dead,
+        &[foe],
+        &[],
+        &profile(),
+        &mut Graph::default(),
+        now,
+        STEP,
+        &Geo { wall: true },
+    );
+    assert!(brain.visible.is_none(), "transient target survived death");
+    assert!(brain.goal.is_none(), "stale route goal survived death");
+    assert!(!brain.had_sight, "sight latch survived death");
+    // ...while everything learned persists.
+    assert!(
+        brain.experience().danger(punished) > 50.0,
+        "danger memory lost on death"
+    );
+    assert_eq!(danger_before, brain.experience().danger(punished));
+    // Respawned far from the punished spot: goals adapt, no drift back.
+    let mut spawned = me(0, Vec3::new(600.0, 600.0, 0.0));
+    run(&mut brain, &mut spawned, &[], &[], &mut now, 40);
+    let goal = brain.goal;
+    assert!(
+        goal.map_or(true, |g| g.distance(punished) > 256.0),
+        "respawned goal {goal:?} walks straight into the punished spot"
     );
 }

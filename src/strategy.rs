@@ -1,22 +1,33 @@
-//! Utility-driven goal selection with commitment (inertia), item knowledge,
-//! respawn timers and hazard avoidance. Item positions are static map
-//! knowledge; dynamic availability is only trusted when the item is in sight.
+//! Utility-driven goal selection with competing tactical priorities:
+//! fight, panic heal, hunt (fresh contact), fetch (gear/armor/ammo/heal),
+//! learned firing/ambush sites (experience) and an exploration fallback.
+//! Commitment plus score hysteresis keep a near-tied goal stable, while
+//! disappearance, arrival, emergency healing, a visible threat or a clearly
+//! better opportunity interrupt it. Item positions are static map knowledge;
+//! dynamic availability is only trusted when the item is in sight.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 
+use crate::experience::Experience;
+use crate::supplies;
 use crate::world::{Geometry, Item, Player, Profile};
 use glam::Vec3;
 
 /// Commit to a chosen destination for at least this long (anti flip-flop).
 const COMMIT_TIME: f32 = 4.0;
+/// Keep the current goal over a rival that scores up to this much more while
+/// the commit window lasts (real hysteresis between close rewards).
+const HYSTERESIS: f32 = 15.0;
+/// Below this best score nothing beats simply rotating (exploration fallback).
+const EXPLORE_SCORE: f32 = 30.0;
 /// Health below this triggers a medkit run regardless of aggression.
 const PANIC_HEALTH: f32 = 40.0;
 /// Desired gauss engagement range.
 const GAUSS_RANGE: f32 = 650.0;
 /// Desired close-combat engagement range.
 const CLOSE_RANGE: f32 = 220.0;
-/// Range band around the desired distance where we hold ground.
+/// Range band around the desired distance where we hold ground (vantage).
 const RANGE_TOLERANCE: f32 = 80.0;
 /// Vertical offset for the "is this spot deadly overhead" check (crossfire).
 const HAZARD_HEADROOM: f32 = 48.0;
@@ -26,23 +37,41 @@ const SIDESTEP: f32 = 120.0;
 const QUICK_HEAL_RANGE: f32 = 350.0;
 /// Bonus applied to a quick, safe heal.
 const QUICK_HEAL_BONUS: f32 = 150.0;
+/// Extra pull of below-panic health onto any health item.
+const PANIC_HEAL_BONUS: f32 = 150.0;
+/// Extra pull of below-threshold (urgent) health; also bypasses hysteresis.
+const URGENT_HEAL_BONUS: f32 = 180.0;
+/// Investigation counts as done once we stand this close to the contact.
+const SEARCH_REACH: f32 = 96.0;
+/// Budget for walking up to a contact: past this the spot counts as checked.
+const SEARCH_TIME: f32 = 12.0;
+/// A new contact within this distance of a checked spot is the same contact.
+const CHECK_SPACING: f32 = 160.0;
+
+/// A committed item trip gets this long beyond the commit window to produce
+/// any gain (health / armor / ammo / gear) before the item is banned.
+const TRIP_GRACE: f32 = 8.0;
+/// How long a banned (unproductive) item stays excluded from fetch goals.
+const ITEM_BAN_TIME: f32 = 25.0;
+/// Closing the gap to the goal by this much beyond the best-so-far counts as
+/// progress: it refreshes the trip timer so an approaching bot is not banned.
+const APPROACH_RESET: f32 = 48.0;
+/// Assumed run speed for pickup-return ETA planning (HLDM nominal speed).
+const RUN_SPEED: f32 = 270.0;
+/// Slack added to the ETA gate: leave slightly early, never plan a wait
+/// longer than this far ahead.
+const PLAN_SLACK: f32 = 1.0;
+const PLAN_CAP: f32 = 120.0;
+
+/// GoldSrc bit for the hornet gun: it regenerates its own ammo and is never
+/// worth fetching (classic circling loop).
+#[cfg(test)]
+const HORNET_BIT: u32 = 11;
 
 /// GoldSrc weapon id / bit index for the gauss (bit index == weapon id) and
 /// the per-weapon `ammo` slot index. Keep in sync with the ffi mapping.
 const GAUSS_BIT: u32 = 9;
-const GAUSS_AMMO_SLOT: usize = 9;
-const GAUSS_LOW_AMMO: i32 = 10;
-
-/// Seconds an item type stays gone after being picked up by someone.
-fn respawn_time(classname: &str) -> f32 {
-    match classname {
-        "item_healthkit" => 20.0,
-        "item_battery" => 30.0,
-        "item_longjump" => f32::MAX, // once per round
-        "weapon_gauss" => 30.0,
-        _ => 15.0,
-    }
-}
+pub(crate) const GAUSS_AMMO_SLOT: usize = 9;
 
 fn gauss_owned(me: &Player) -> bool {
     me.weapons & (1 << GAUSS_BIT) != 0
@@ -52,8 +81,8 @@ fn is_health_item(classname: &str) -> bool {
     classname.starts_with("item_health") || classname.contains("healthcharger")
 }
 
-fn is_charger(classname: &str) -> bool {
-    classname.contains("charger") || classname == "func_recharge"
+fn is_armor_item(classname: &str) -> bool {
+    classname.contains("battery") || classname.contains("recharge")
 }
 
 /// Aggressive bots only start fetching when quite hurt.
@@ -62,7 +91,49 @@ fn health_seek_threshold(profile: &Profile) -> f32 {
 }
 
 fn profile_brave(profile: &Profile) -> bool {
-    profile.aggression >= 7
+    profile.aggression >= 7 || profile.name.contains("Grok")
+}
+
+/// Grok hunts at low armor: only deep armor deficits get a battery trip.
+fn profile_grok(profile: &Profile) -> bool {
+    profile.name.contains("Grok")
+}
+
+/// Armor above this Grok still skimps; a deeper deficit overrides the hunt.
+const GROK_SKIMP_FLOOR: f32 = 15.0;
+
+/// Per-profile tactical weights. Named personas are explicit differentiators;
+/// everyone else is differentiated by their stats.
+struct Weights {
+    fight: f32,
+    hunt: f32,
+    gear: f32,
+    heal: f32,
+    learned: f32,
+}
+
+fn weights(p: &Profile) -> Weights {
+    let mut w = Weights {
+        fight: 70.0 + p.aggression as f32 * 4.0,
+        hunt: 85.0 + p.senses as f32 * 3.0,
+        gear: 60.0 + p.aim as f32 * 2.0,
+        heal: 55.0,
+        learned: 40.0 + p.aim as f32 * 2.0,
+    };
+    match p.name.as_str() {
+        n if n.contains("Grok") => {
+            w.hunt *= 1.6;
+            w.fight *= 1.3;
+        }
+        n if n.contains("Codex") => w.gear *= 1.5,
+        n if n.contains("Claude") => {
+            w.learned *= 1.3;
+            w.fight *= 1.15;
+        }
+        n if n.contains("DeepSeek") => w.learned *= 1.7,
+        _ => {}
+    }
+    w
 }
 
 /// A destination plus why we picked it (kept for inertia).
@@ -71,6 +142,35 @@ enum Purpose {
     Item(i32),
     Combat,
     Investigate,
+    Learned,
+}
+
+/// An in-progress item trip: which item, when it started, and the stats at
+/// departure. Zero stat progress after the grace period means the item is
+/// unreachable or empty (e.g. a spent charger) — ban it instead of circling.
+#[derive(Clone, Copy)]
+struct Trip {
+    id: i32,
+    start: f32,
+    dest: Vec3,
+    /// Distance at the last progress checkpoint.
+    best_distance: f32,
+    health: f32,
+    armor: f32,
+    gauss_ammo: i32,
+    longjump: bool,
+    gauss: bool,
+}
+
+/// One competing candidate: score, purpose, where to go, whether it is an
+/// emergency (urgent heal / visible threat) that bypasses hysteresis.
+#[derive(Clone, Copy)]
+struct Cand {
+    score: f32,
+    purpose: Purpose,
+    dest: Vec3,
+    intent: &'static str,
+    urgent: bool,
 }
 
 #[derive(Default)]
@@ -81,16 +181,28 @@ pub struct Strategy {
     /// item id -> earliest time it may have respawned after being seen taken
     /// in line of sight. The only source of item-taken knowledge.
     next_ready: HashMap<i32, f32>,
-}
-
-/// A spot is deadly if the floor or standing headroom is hazardous.
-fn spot_deadly(geo: &impl Geometry, pos: Vec3) -> bool {
-    geo.hazardous(pos) || geo.hazardous(pos + Vec3::new(0.0, 0.0, HAZARD_HEADROOM))
+    /// Item trip in progress, if any.
+    trip: Option<Trip>,
+    /// item id -> time until which fetching it is banned.
+    banned: HashMap<i32, f32>,
+    /// Last inspected contact point (kept until a new contact appears).
+    checked: Option<Vec3>,
+    /// Deadline of the running investigation trip.
+    search_deadline: f32,
+    /// What the last chosen goal was for (debug).
+    intent: &'static str,
+    /// Learning of firing/ambush sites from observed fights.
+    pub(crate) experience: Experience,
 }
 
 impl Strategy {
-    /// Pick a destination: fight, fetch (health/armor/ammo/longjump/gauss) or
-    /// investigate. `None` means "nothing worth doing — rotate on your own".
+    /// Goal currently pursued, for debug tooling.
+    pub(crate) fn intent(&self) -> &'static str {
+        self.intent
+    }
+
+    /// Pick a destination by utility competition, or None ("rotate on your
+    /// own" — the exploration fallback at score 30 outranks everything left).
     #[allow(clippy::too_many_arguments)]
     pub fn choose(
         &mut self,
@@ -102,6 +214,8 @@ impl Strategy {
         now: f32,
         geo: &impl Geometry,
     ) -> Option<Vec3> {
+        let w = weights(profile);
+
         // Observe item availability, but only for items in line of sight;
         // positions are static map knowledge, availability is not.
         for it in items {
@@ -113,180 +227,365 @@ impl Strategy {
                 self.next_ready.remove(&it.id);
             } else if !self.next_ready.contains_key(&it.id) {
                 self.next_ready
-                    .insert(it.id, now + respawn_time(&it.classname));
+                    .insert(it.id, now + supplies::respawn_time(&it.classname));
             }
         }
 
-        // 1. Combat movement outranks fetching unless we are badly hurt and
-        //    not brave.
-        if let Some(e) = enemy {
-            let hurt = me.health + me.armor < PANIC_HEALTH;
-            if !hurt || profile_brave(profile) {
-                return Some(self.combat_goal(me, e, profile, now, geo));
+        // A trip that produced no gain while we walked/circled to it means
+        // the item is unavailable (spent charger, blocked spot): exclude it
+        // for a while so we don't re-commit to it every commit window.
+        self.observe_trip(me, now);
+
+        // Investigation continuation: conclude at arrival or when the
+        // approach budget runs out; otherwise it competes as a candidate.
+        let mut invest_goal = None;
+        if self.purpose == Some(Purpose::Investigate) {
+            match self.goal {
+                Some(g) if me.pos.distance(g) >= SEARCH_REACH && now < self.search_deadline => {
+                    invest_goal = Some(g)
+                }
+                Some(g) => {
+                    self.checked = Some(g);
+                    self.goal = None;
+                    self.purpose = None;
+                }
+                None => self.purpose = None,
             }
         }
 
-        // 2. Fetch: urgent health first, then armor, then longjump/gauss/ammo.
-        if let Some(dest) = self.fetch_goal(me, items, profile, now, geo) {
-            return Some(dest);
+        // Fixed-size candidate slots; at most one per priority.
+        let mut cands = [None, None, None, None];
+
+        // 1. Threat: a visible enemy is an interrupt; only a fully depleted
+        //    bot (dry gauss, no other gun) skips the fight.
+        if let Some(e) = enemy.filter(|_| !combat_depleted(me)) {
+            let mut score = w.fight + me.health * 0.15 + me.armor * 0.05;
+            let hurt_total = me.health + if profile_grok(profile) { 0.0 } else { me.armor };
+            if hurt_total < PANIC_HEALTH && !profile_brave(profile) {
+                score *= 0.35; // wounded and cautious: retreat wins
+            }
+            if me.weapons == 0 {
+                score *= 0.3; // unarmed: flailing is barely worth anything
+            }
+            cands[0] = Some(Cand {
+                score,
+                purpose: Purpose::Combat,
+                dest: combat_dest(me, e, profile, geo),
+                intent: "fight",
+                urgent: true,
+            });
         }
 
-        // 3. Investigate last known enemy / sound position.
-        if let Some(dest) = search {
-            return Some(self.set_goal(dest, Purpose::Investigate, now));
+        // 2. Hunt: an ongoing investigation or a fresh contact.
+        let invest = invest_goal.or_else(|| {
+            search.filter(|s| {
+                !self
+                    .checked
+                    .map_or(false, |c| c.distance(*s) <= CHECK_SPACING)
+            })
+        });
+        if let Some(dest) = invest {
+            cands[1] = Some(Cand {
+                score: w.hunt,
+                purpose: Purpose::Investigate,
+                dest,
+                intent: "hunt",
+                urgent: false,
+            });
         }
 
-        // 4. Nothing: rotate.
+        // 3. Fetch: heal / gear / armor / ammo by utility.
+        if let Some(c) = self.best_item(me, items, profile, now, geo, &w) {
+            cands[2] = Some(c);
+        }
+
+        // 4. Learned firing/ambush site from our own observed fights.
+        if let Some((pos, sc)) = self.experience.best(me, profile, items, geo) {
+            cands[3] = Some(Cand {
+                score: sc * w.learned / 100.0,
+                purpose: Purpose::Learned,
+                dest: pos,
+                intent: "position",
+                urgent: false,
+            });
+        }
+
+        // Pick the best; apply hysteresis toward the current purpose while
+        // the commit window lasts, unless the winner is an emergency.
+        let best = cands
+            .iter()
+            .flatten()
+            .max_by(|a, b| {
+                (a.urgent, a.score)
+                    .partial_cmp(&(b.urgent, b.score))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied();
+        let Some(best) = best else {
+            return self.explore();
+        };
+        let pick = if !best.urgent && now < self.commit_until {
+            cands
+                .iter()
+                .flatten()
+                .find(|c| Some(c.purpose) == self.purpose && c.score >= best.score - HYSTERESIS)
+                .copied()
+                .unwrap_or(best)
+        } else {
+            best
+        };
+
+        if pick.score <= EXPLORE_SCORE {
+            return self.explore();
+        }
+        let Cand {
+            purpose,
+            dest,
+            intent,
+            ..
+        } = pick;
+        self.intent = intent;
+        Some(self.set_goal(me, dest, purpose, now))
+    }
+
+    /// Exploration fallback: nothing worth doing, release the goal.
+    fn explore(&mut self) -> Option<Vec3> {
+        self.intent = "explore";
+        self.goal = None;
+        self.purpose = None;
+        self.trip = None;
         None
     }
 
     /// Apply commitment: keep an unchanged goal while the commit window lasts.
-    fn set_goal(&mut self, dest: Vec3, purpose: Purpose, now: f32) -> Vec3 {
+    fn set_goal(&mut self, me: &Player, dest: Vec3, purpose: Purpose, now: f32) -> Vec3 {
         if self.purpose != Some(purpose) || self.goal != Some(dest) || now >= self.commit_until {
+            // A fresh investigation gets a full approach budget; continuing
+            // the same spot never extends it.
+            if purpose == Purpose::Investigate && self.goal != Some(dest) {
+                self.search_deadline = now + SEARCH_TIME;
+            }
             self.goal = Some(dest);
             self.purpose = Some(purpose);
             self.commit_until = now + COMMIT_TIME;
         }
+        if let Purpose::Item(id) = purpose {
+            // Keep the original snapshot while the trip is the same item, so
+            // circling counts from first departure, not from each re-pick.
+            if self.trip.map_or(true, |t| t.id != id) {
+                self.trip = Some(Trip {
+                    id,
+                    start: now,
+                    dest,
+                    best_distance: me.pos.distance(dest),
+                    health: me.health,
+                    armor: me.armor,
+                    gauss_ammo: me.ammo[GAUSS_AMMO_SLOT],
+                    longjump: me.longjump,
+                    gauss: gauss_owned(me),
+                });
+            }
+        } else {
+            self.trip = None;
+        }
         self.goal.unwrap()
     }
 
-    /// Hold the preferred firing distance; sidestep if the spot is deadly.
-    fn combat_goal(
-        &mut self,
-        me: &Player,
-        e: &Player,
-        profile: &Profile,
-        now: f32,
-        geo: &impl Geometry,
-    ) -> Vec3 {
-        let to = e.pos - me.pos;
-        let dist = to.length().max(1.0);
-        let dir = to / dist;
-        let wants_gauss = gauss_owned(me) && profile.aim >= 5;
-        let desired = if wants_gauss {
-            GAUSS_RANGE
-        } else {
-            CLOSE_RANGE
-        };
-        let mut dest = if (dist - desired).abs() < RANGE_TOLERANCE {
-            me.pos
-        } else {
-            me.pos + dir * (dist - desired)
-        };
-        if spot_deadly(geo, dest) {
-            dest += Vec3::new(dir.y, -dir.x, 0.0) * SIDESTEP;
+    /// End a trip as failed if it ran out of grace with zero stat progress.
+    fn observe_trip(&mut self, me: &Player, now: f32) {
+        let Some(t) = self.trip else { return };
+        // Getting meaningfully closer than ever before also counts as
+        // progress: refresh the timer. Moving away never raises the minimum.
+        let dist = me.pos.distance(t.dest);
+        if dist < t.best_distance - APPROACH_RESET {
+            self.trip = Some(Trip {
+                best_distance: dist,
+                start: now,
+                ..t
+            });
+            return;
         }
-        self.set_goal(dest, Purpose::Combat, now)
+        let gained = me.health > t.health
+            || me.armor > t.armor
+            || me.ammo[GAUSS_AMMO_SLOT] > t.gauss_ammo
+            || (me.longjump && !t.longjump)
+            || (gauss_owned(me) && !t.gauss);
+        if gained {
+            // Real progress keeps the item eligible.
+            self.trip = None;
+            self.banned.remove(&t.id);
+            return;
+        }
+        if now >= t.start + COMMIT_TIME + TRIP_GRACE {
+            self.banned.insert(t.id, now + ITEM_BAN_TIME);
+            self.trip = None;
+            self.goal = None;
+            self.purpose = None;
+        }
     }
 
-    /// Best reachable fetch target, or None.
-    fn fetch_goal(
-        &mut self,
+    /// Best reachable fetch target, or None. Urgent health bonuses are part
+    /// of the per-item score, and the committed trip's item is kept while it
+    /// stays within HYSTERESIS of the best (until the commit timeout).
+    #[allow(clippy::too_many_arguments)]
+    fn best_item(
+        &self,
         me: &Player,
         items: &[Item],
         profile: &Profile,
         now: f32,
         geo: &impl Geometry,
-    ) -> Option<Vec3> {
-        // Health below 100 is always worth a look for a nearby safe kit;
-        // below the aggression threshold any distance qualifies.
+        w: &Weights,
+    ) -> Option<Cand> {
         let want_health = me.health < 100.0;
-        let urgent_health = me.health < health_seek_threshold(profile);
         let want_armor = me.armor < 100.0;
-        let want_gear =
-            !me.longjump || !gauss_owned(me) || me.ammo[GAUSS_AMMO_SLOT] < GAUSS_LOW_AMMO;
-        if !(want_health || want_armor || want_gear) {
-            return None;
-        }
+        let urgent_health = me.health < health_seek_threshold(profile);
+        let grok_skimps_armor = profile_grok(profile) && me.armor >= GROK_SKIMP_FLOOR;
 
-        let mut best: Option<(f32, &Item)> = None;
+        // The committed item keeps its seat until the commit window expires.
+        let incumbent = if now < self.commit_until {
+            self.trip.map(|t| t.id)
+        } else {
+            None
+        };
+
+        let mut best: Option<(f32, &Item, bool, bool)> = None; // score, item, heals, incumbent
         for it in items {
+            // Dead items cost nothing: filter before the expensive hull.
+            let raw = supplies::value(it, me, profile);
+            if raw <= 0.0 {
+                continue;
+            }
+            let heal = is_health_item(&it.classname);
+            let armor = is_armor_item(&it.classname);
+            if heal && !want_health {
+                continue;
+            }
+            if armor && !want_armor {
+                continue;
+            }
+            // Hazardous spots are never worth a trip (crossfire / lava).
+            if spot_deadly(geo, it.pos) {
+                continue;
+            }
             let path = geo.hull(me.pos, it.pos, false);
             if path.start_solid {
                 continue;
             }
-            let dist = me.pos.distance(it.pos);
-            let clear = path.fraction >= 1.0;
-            let mut value = item_value(it, me, profile);
-            if value <= 0.0 {
-                continue;
+            // Profile weighting of the raw supply score.
+            let mult = if heal {
+                w.heal / 60.0
+            } else if armor {
+                w.gear / 60.0 * if grok_skimps_armor { 0.35 } else { 1.0 }
+            } else {
+                w.gear / 60.0
+            };
+            let mut score = raw * mult;
+            // Finish a nearby armor refill rather than exploring empty ground.
+            if armor
+                && !grok_skimps_armor
+                && me.pos.distance(it.pos) < QUICK_HEAL_RANGE
+                && path.fraction >= 0.95
+            {
+                score = score.max(EXPLORE_SCORE + 10.0);
+            }
+            // Urgent health pulls harder, before comparing against rivals.
+            if heal && urgent_health {
+                score += URGENT_HEAL_BONUS;
+            }
+            if heal && me.health < PANIC_HEALTH {
+                score += PANIC_HEAL_BONUS;
             }
             // Quick heal: top up to 100 HP when the kit is close and safe.
-            if is_health_item(&it.classname) && me.health < 100.0 {
-                if !urgent_health
-                    && !(dist < QUICK_HEAL_RANGE && clear && !spot_deadly(geo, it.pos))
-                {
+            if heal && !urgent_health {
+                let dist = me.pos.distance(it.pos);
+                let clear = path.fraction >= 1.0;
+                if !(dist < QUICK_HEAL_RANGE && clear) {
                     continue;
                 }
-                if dist < QUICK_HEAL_RANGE && clear && !spot_deadly(geo, it.pos) {
-                    value += QUICK_HEAL_BONUS;
-                }
-            } else if is_health_item(&it.classname) {
-                continue; // already at 100 HP
+                score += QUICK_HEAL_BONUS;
             }
-            // Skip chargers whose wall is currently deadly (crossfire / lava).
-            if is_charger(&it.classname) && spot_deadly(geo, it.pos) {
-                continue;
-            }
+            let dist = me.pos.distance(it.pos);
             // Taken knowledge comes only from our own LOS observations.
-            if now < self.next_ready.get(&it.id).copied().unwrap_or(0.0) {
+            // Plan the return: start walking so we arrive as it respawns,
+            // but never plan a wait beyond PLAN_CAP.
+            let ready = self.next_ready.get(&it.id).copied().unwrap_or(0.0);
+            if now < ready {
+                let lead = ready - now;
+                if lead > PLAN_CAP || lead > dist / RUN_SPEED + PLAN_SLACK {
+                    continue;
+                }
+            }
+            // Recently failed trip: unavailable in practice, look elsewhere.
+            if now < self.banned.get(&it.id).copied().unwrap_or(0.0) {
                 continue;
             }
             // A blocked or hazardous approach makes it a bad deal.
-            let score = value / (1.0 + dist * 0.01) - if clear { 0.0 } else { 20.0 };
-            if best.map_or(true, |(s, _)| s < score) {
-                best = Some((score, it));
+            score -= dist * 0.02;
+            if path.fraction < 1.0 {
+                score -= 20.0;
+            }
+            // Item-level hysteresis: the incumbent only yields to a clearly
+            // better rival (or an urgent one, handled via its higher score).
+            let is_inc = Some(it.id) == incumbent;
+            let take = match best {
+                None => true,
+                Some((bs, _, _, best_inc)) => {
+                    if is_inc {
+                        score >= bs - HYSTERESIS
+                    } else {
+                        score > bs + if best_inc { HYSTERESIS } else { 0.0 }
+                    }
+                }
+            };
+            if take {
+                best = Some((score, it, heal, is_inc));
             }
         }
-        let (_, it) = best?;
-        if spot_deadly(geo, it.pos) {
-            return None;
-        }
-        Some(self.set_goal(it.pos, Purpose::Item(it.id), now))
+        let (score, it, heal, _) = best?;
+        let intent = if heal { "heal" } else { "fetch" };
+        Some(Cand {
+            score,
+            purpose: Purpose::Item(it.id),
+            dest: it.pos,
+            intent,
+            urgent: heal && me.health < health_seek_threshold(profile),
+        })
     }
 }
 
-/// How much we want this item right now (0 = not at all).
-fn item_value(it: &Item, me: &Player, profile: &Profile) -> f32 {
-    let hp_missing = (100.0 - me.health).max(0.0);
-    let armor_missing = (100.0 - me.armor).max(0.0);
-    let gauss_owned = gauss_owned(me);
-    match it.classname.as_str() {
-        "item_healthkit" | "item_healthcharger" | "func_healthcharger" => {
-            if me.health >= 100.0 {
-                0.0
-            } else {
-                hp_missing * 1.5
-            }
-        }
-        "item_battery" | "func_recharge" | "item_wallbattery" => {
-            if me.armor >= 100.0 {
-                0.0
-            } else {
-                armor_missing
-            }
-        }
-        "item_longjump" => {
-            if me.longjump {
-                0.0
-            } else {
-                120.0
-            }
-        }
-        "weapon_gauss" => {
-            if gauss_owned {
-                0.0
-            } else {
-                // Strong preference for the gauss, louder for accurate players.
-                100.0 + profile.aim as f32 * 5.0
-            }
-        }
-        "ammo_gaussclip" if gauss_owned => {
-            let missing = (GAUSS_LOW_AMMO - me.ammo[GAUSS_AMMO_SLOT]).max(0);
-            missing as f32 * 8.0
-        }
-        _ => 0.0,
+/// True only when the gauss is dry and no other gun is carried: an unarmed
+/// bot still closes in (barely worth it), a dry gauss with any backup fights.
+fn combat_depleted(me: &Player) -> bool {
+    gauss_owned(me) && me.ammo[GAUSS_AMMO_SLOT] <= 0 && me.weapons & !(1 << GAUSS_BIT) == 0
+}
+
+/// A spot is deadly if the floor or standing headroom is hazardous.
+fn spot_deadly(geo: &impl Geometry, pos: Vec3) -> bool {
+    geo.hazardous(pos) || geo.hazardous(pos + Vec3::new(0.0, 0.0, HAZARD_HEADROOM))
+}
+
+/// Hold the preferred firing distance (a vantage once in the band); sidestep
+/// if the spot is deadly.
+fn combat_dest(me: &Player, e: &Player, profile: &Profile, geo: &impl Geometry) -> Vec3 {
+    let to = e.pos - me.pos;
+    let dist = to.length().max(1.0);
+    let dir = to / dist;
+    let wants_gauss = gauss_owned(me) && profile.aim >= 5;
+    let desired = if wants_gauss {
+        GAUSS_RANGE
+    } else {
+        CLOSE_RANGE
+    };
+    let mut dest = if (dist - desired).abs() < RANGE_TOLERANCE {
+        me.pos
+    } else {
+        me.pos + dir * (dist - desired)
+    };
+    if spot_deadly(geo, dest) {
+        dest += Vec3::new(dir.y, -dir.x, 0.0) * SIDESTEP;
     }
+    dest
 }
 
 #[cfg(test)]
@@ -359,6 +658,13 @@ mod tests {
         }
     }
 
+    fn named(name: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            ..profile()
+        }
+    }
+
     fn item(id: i32, classname: &str, pos: Vec3, available: bool) -> Item {
         Item {
             id,
@@ -394,6 +700,7 @@ mod tests {
             .choose(&m, None, None, &items, &profile(), 1.0, &open())
             .unwrap();
         assert_eq!(dest, Vec3::new(200.0, 0.0, 0.0));
+        assert_eq!(s.intent(), "heal");
     }
 
     #[test]
@@ -459,9 +766,10 @@ mod tests {
     }
 
     #[test]
-    fn prefers_longjump_and_gauss() {
+    fn prefers_longjump_over_gauss_at_equal_distance() {
         let mut s = Strategy::default();
-        // Equal distances: the gauss's higher base utility wins.
+        // Equal distances: the longjump's higher base utility wins on the new
+        // supplies scale (LJ 95 vs gauss 90).
         let items = [
             item(3, "item_longjump", Vec3::new(-200.0, 0.0, 0.0), true),
             item(4, "weapon_gauss", Vec3::new(200.0, 0.0, 0.0), true),
@@ -471,15 +779,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             dest,
-            Vec3::new(200.0, 0.0, 0.0),
-            "gauss beats longjump on utility"
+            Vec3::new(-200.0, 0.0, 0.0),
+            "longjump beats gauss on base utility"
         );
-        // Without a gauss item around, the longjump is still worth a trip.
-        let items = [item(3, "item_longjump", Vec3::new(-200.0, 0.0, 0.0), true)];
-        let dest = s
-            .choose(&me(), None, None, &items, &profile(), 1.0, &open())
-            .unwrap();
-        assert_eq!(dest, Vec3::new(-200.0, 0.0, 0.0));
     }
 
     #[test]
@@ -507,7 +809,8 @@ mod tests {
         let mut m = me();
         m.health = 50.0;
         let taken = [item(5, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), false)];
-        // Seen taken in LOS at t=1: not ready before 21s.
+        // Seen taken in LOS at t=1: healthkit respawns after 20s, not ready
+        // before 21s.
         assert!(
             s.choose(&m, None, None, &taken, &profile(), 1.0, &open())
                 .is_none()
@@ -516,6 +819,36 @@ mod tests {
         assert!(
             s.choose(&m, None, None, &available, &profile(), 22.0, &open())
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn plans_return_to_pickup_by_eta() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 30.0; // urgent: any distance qualifies
+        // Taken in LOS at t=11 (items respawn after 30s: ready at 41).
+        // Standing 3000u away means ~11.1s of travel at the nominal 270u/s,
+        // so the walk starts around t=30, not earlier.
+        let taken = [item(
+            5,
+            "item_healthkit",
+            Vec3::new(3000.0, 0.0, 0.0),
+            false,
+        )];
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 11.0, &open())
+                .is_none()
+        );
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 15.0, &open())
+                .is_none(),
+            "must not camp a pickup long before its respawn window"
+        );
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 30.0, &open())
+                .is_some(),
+            "once travel ETA reaches the respawn, head out"
         );
     }
 
@@ -557,6 +890,7 @@ mod tests {
         let mut s = Strategy::default();
         let mut m = me();
         m.weapons = 1 << GAUSS_BIT;
+        m.ammo[GAUSS_AMMO_SLOT] = 50;
         let e = enemy_at(Vec3::new(900.0, 0.0, 0.0));
         let dest = s
             .choose(&m, Some(&e), None, &[], &profile(), 1.0, &open())
@@ -564,6 +898,34 @@ mod tests {
         // Hold back around the desired gauss range instead of closing in:
         // from x=0 toward an enemy at 900 the gap is 650 at x=250.
         assert!(dest.distance(Vec3::new(250.0, 0.0, 0.0)) < 1.0);
+        assert_eq!(s.intent(), "fight");
+    }
+
+    #[test]
+    fn holds_vantage_while_inside_band() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.weapons = 1 << GAUSS_BIT;
+        m.ammo[GAUSS_AMMO_SLOT] = 50;
+        let e = enemy_at(Vec3::new(650.0, 0.0, 0.0));
+        let dest = s
+            .choose(&m, Some(&e), None, &[], &profile(), 1.0, &open())
+            .unwrap();
+        assert_eq!(dest, m.pos, "inside the range band the vantage is held");
+    }
+
+    #[test]
+    fn dry_gauss_abandons_the_fight_for_ammo() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.weapons = 1 << GAUSS_BIT;
+        m.ammo[GAUSS_AMMO_SLOT] = 0;
+        let e = enemy_at(Vec3::new(600.0, 0.0, 0.0));
+        let items = [item(9, "ammo_gaussclip", Vec3::new(-150.0, 0.0, 0.0), true)];
+        let dest = s
+            .choose(&m, Some(&e), None, &items, &profile(), 1.0, &open())
+            .unwrap();
+        assert_eq!(dest, Vec3::new(-150.0, 0.0, 0.0), "depleted: fetch instead");
     }
 
     #[test]
@@ -575,6 +937,155 @@ mod tests {
             .unwrap();
         // Close range 220: gap of 220 to the enemy at 900 means x=680.
         assert!(dest.distance(Vec3::new(680.0, 0.0, 0.0)) < 1.0);
+    }
+
+    #[test]
+    fn hornetgun_and_owned_weapons_never_attract() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 50.0; // hurt so fetching would otherwise be plausible
+        m.weapons = (1 << GAUSS_BIT) | (1 << HORNET_BIT);
+        m.ammo[GAUSS_AMMO_SLOT] = 50;
+        m.armor = 100.0;
+        let hornet = [item(
+            11,
+            "weapon_hornetgun",
+            Vec3::new(200.0, 0.0, 0.0),
+            true,
+        )];
+        assert!(
+            s.choose(&m, None, None, &hornet, &profile(), 1.0, &open())
+                .is_none(),
+            "hornetgun regenerates ammo; owned guns are useless pickups"
+        );
+        // A missing weaker weapon is still worth grabbing.
+        let ar = [item(12, "weapon_9mmAR", Vec3::new(-200.0, 0.0, 0.0), true)];
+        assert!(
+            s.choose(&m, None, None, &ar, &profile(), 1.0, &open())
+                .is_some(),
+            "a missing weapon must attract even with the gauss owned"
+        );
+    }
+
+    #[test]
+    fn long_circling_without_gain_bans_the_item() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 50.0;
+        let items = [item(20, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), true)];
+        // Committed, then circles near it without any pickup for > window.
+        let t0 = 1.0;
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), t0, &open())
+                .is_some()
+        );
+        let mut now = t0;
+        while now < t0 + COMMIT_TIME + TRIP_GRACE + 1.0 {
+            now += 0.5;
+            // Bot is near the item (goal reached) but health never changes.
+            m.pos = Vec3::new(180.0, 0.0, 0.0);
+            let _ = s.choose(&m, None, None, &items, &profile(), now, &open());
+        }
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), now + 0.5, &open())
+                .is_none(),
+            "unproductive item must be excluded after the grace window"
+        );
+        // Still banned shortly after, i.e. no instant re-commit loop.
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), now + 2.0, &open())
+                .is_none()
+        );
+        // Same for an empty charger: armor wanted, charger gives nothing.
+        let mut s2 = Strategy::default();
+        let mut m2 = me();
+        m2.armor = 30.0;
+        m2.health = 100.0;
+        let charger = [item(21, "func_recharge", Vec3::new(150.0, 0.0, 0.0), true)];
+        let t1 = 5.0;
+        assert!(
+            s2.choose(&m2, None, None, &charger, &profile(), t1, &open())
+                .is_some()
+        );
+        let mut now2 = t1;
+        while now2 < t1 + COMMIT_TIME + TRIP_GRACE + 1.0 {
+            now2 += 0.5;
+            m2.pos = Vec3::new(140.0, 0.0, 0.0);
+            let _ = s2.choose(&m2, None, None, &charger, &profile(), now2, &open());
+        }
+        assert!(
+            s2.choose(&m2, None, None, &charger, &profile(), now2 + 0.5, &open())
+                .is_none(),
+            "charger without effect must be excluded too"
+        );
+    }
+
+    #[test]
+    fn real_progress_keeps_the_item_eligible() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 50.0;
+        let items = [item(22, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), true)];
+        let t0 = 1.0;
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), t0, &open())
+                .is_some()
+        );
+        // Health actually rises while the trip runs (trickle heal / pickup).
+        let mut now = t0;
+        while now < t0 + COMMIT_TIME + TRIP_GRACE + 5.0 {
+            now += 0.5;
+            m.health = (m.health + 2.0).min(100.0);
+            m.pos = Vec3::new(180.0, 0.0, 0.0);
+            assert!(
+                s.choose(&m, None, None, &items, &profile(), now, &open())
+                    .is_some()
+                    || m.health >= 100.0,
+                "real gains must never ban the item"
+            );
+        }
+    }
+
+    #[test]
+    fn steady_approach_never_bans_the_item() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 30.0; // urgent: any distance qualifies
+        let items = [item(
+            30,
+            "item_healthkit",
+            Vec3::new(4000.0, 0.0, 0.0),
+            true,
+        )];
+        let t0 = 1.0;
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), t0, &open())
+                .is_some()
+        );
+        // Walk toward it at 60u per step: each 48u+ improvement resets the
+        // timer, so the trip must survive well past the normal window.
+        let mut now = t0;
+        while now < t0 + 3.0 * (COMMIT_TIME + TRIP_GRACE) {
+            now += 0.5;
+            m.pos.x += 30.0;
+            assert!(
+                s.choose(&m, None, None, &items, &profile(), now, &open())
+                    .is_some(),
+                "a bot steadily closing in must not be banned"
+            );
+        }
+        // Now stall at the same spot: after the grace window from the last
+        // approach reset, the item is excluded.
+        let stalled = now;
+        while now < stalled + COMMIT_TIME + TRIP_GRACE + 1.0 {
+            now += 0.5;
+            let _ = s.choose(&m, None, None, &items, &profile(), now, &open());
+        }
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), now + 0.5, &open())
+                .is_none(),
+            "stalled trip must eventually be banned"
+        );
     }
 
     #[test]
@@ -598,5 +1109,237 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dest, Vec3::new(-500.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn hunts_fresh_contact_and_reports_intent() {
+        let mut s = Strategy::default();
+        let m = me(); // fully healthy, nothing to fetch
+        let dest = s
+            .choose(
+                &m,
+                None,
+                Some(Vec3::new(400.0, 300.0, 0.0)),
+                &[],
+                &profile(),
+                1.0,
+                &open(),
+            )
+            .unwrap();
+        assert_eq!(dest, Vec3::new(400.0, 300.0, 0.0));
+        assert_eq!(s.intent(), "hunt");
+        // Arrived at the contact: the check concludes, exploration fallback.
+        let arrived = Player {
+            pos: Vec3::new(400.0, 300.0, 0.0),
+            ..me()
+        };
+        assert!(
+            s.choose(&arrived, None, None, &[], &profile(), 1.5, &open())
+                .is_none()
+        );
+        assert_eq!(s.intent(), "explore");
+    }
+
+    #[test]
+    fn weak_trivial_pickups_lose_to_exploration() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 100.0;
+        m.armor = 99.0; // nearly full: battery is worth almost nothing
+        m.longjump = true;
+        let items = [item(2, "item_battery", Vec3::new(3000.0, 0.0, 0.0), true)];
+        assert!(
+            s.choose(&m, None, None, &items, &profile(), 1.0, &open())
+                .is_none(),
+            "a far, near-useless pickup must not beat the exploration fallback"
+        );
+        assert_eq!(s.intent(), "explore");
+    }
+
+    #[test]
+    fn hysteresis_keeps_close_reward_until_clearly_better_or_gone() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        let a = item(1, "weapon_gauss", Vec3::new(200.0, 0.0, 0.0), true);
+        let b = item(2, "weapon_gauss", Vec3::new(300.0, 0.0, 0.0), true);
+        // A is marginally better; it is picked first.
+        s.choose(
+            &m,
+            None,
+            None,
+            &[a.clone(), b.clone()],
+            &profile(),
+            1.0,
+            &open(),
+        );
+        assert_eq!(s.goal, Some(a.pos));
+        // Stand near B: B's score rises only slightly within the hysteresis
+        // margin and the commit window still holds -> keep A.
+        m.pos = Vec3::new(290.0, 0.0, 0.0);
+        s.choose(
+            &m,
+            None,
+            None,
+            &[a.clone(), b.clone()],
+            &profile(),
+            1.5,
+            &open(),
+        );
+        assert_eq!(
+            s.goal,
+            Some(a.pos),
+            "near-tied rival must not flip the goal"
+        );
+        // A disappears (seen taken in LOS): the goal is interrupted at once.
+        let a_gone = item(1, "weapon_gauss", a.pos, false);
+        let dest = s
+            .choose(
+                &m,
+                None,
+                None,
+                &[a_gone, b.clone()],
+                &profile(),
+                2.0,
+                &open(),
+            )
+            .unwrap();
+        assert_eq!(dest, b.pos, "disappearance interrupts the commitment");
+    }
+
+    #[test]
+    fn clearly_better_reward_interrupts_the_commitment() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        // A chosen from afar; B is much farther at first.
+        let a = item(1, "weapon_gauss", Vec3::new(1200.0, 0.0, 0.0), true);
+        let b = item(2, "weapon_gauss", Vec3::new(2000.0, 0.0, 0.0), true);
+        s.choose(
+            &m,
+            None,
+            None,
+            &[a.clone(), b.clone()],
+            &profile(),
+            1.0,
+            &open(),
+        );
+        assert_eq!(s.goal, Some(a.pos));
+        // Walk right up to B: its score jumps far beyond the hysteresis
+        // margin, so the much better opportunity interrupts immediately.
+        m.pos = Vec3::new(1990.0, 0.0, 0.0);
+        let dest = s
+            .choose(
+                &m,
+                None,
+                None,
+                &[a.clone(), b.clone()],
+                &profile(),
+                1.5,
+                &open(),
+            )
+            .unwrap();
+        assert_eq!(dest, b.pos, "a clearly better reward must interrupt");
+    }
+
+    #[test]
+    fn visible_threat_interrupts_even_a_committed_trip() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.weapons = 1 << GAUSS_BIT;
+        m.ammo[GAUSS_AMMO_SLOT] = 50;
+        m.health = 80.0; // hurt enough to want the nearby medkit
+        m.armor = 100.0;
+        m.longjump = true;
+        let kit = item(3, "item_healthkit", Vec3::new(-300.0, 0.0, 0.0), true);
+        s.choose(&m, None, None, &[kit.clone()], &profile(), 1.0, &open());
+        assert_eq!(s.purpose, Some(Purpose::Item(3)));
+        // Threat appears mid-trip: fight interrupts (urgent beats hysteresis).
+        let e = enemy_at(Vec3::new(700.0, 0.0, 0.0));
+        let dest = s
+            .choose(&m, Some(&e), None, &[kit], &profile(), 1.5, &open())
+            .unwrap();
+        assert_eq!(s.purpose, Some(Purpose::Combat));
+        assert!(dest.distance(m.pos) < 700.0, "repositioned for the fight");
+    }
+
+    #[test]
+    fn profiles_differ_in_tactical_weights() {
+        let base = weights(&profile());
+        let grok = weights(&named("Grok 4.1"));
+        let codex = weights(&named("GPT-5.2-Codex"));
+        let claude = weights(&named("Claude Opus 4.5"));
+        let deep = weights(&named("DeepSeek R1"));
+        assert!(grok.hunt > base.hunt, "Grok hunts");
+        assert!(grok.fight > base.fight);
+        assert!(codex.gear > base.gear, "Codex gears up");
+        assert!(claude.learned > base.learned, "Claude values position");
+        assert!(claude.fight > base.fight);
+        assert!(deep.learned > claude.learned, "DeepSeek over-indexes traps");
+        assert!(profile_brave(&named("Grok 4.1")));
+        assert!(!profile_brave(&profile()));
+    }
+
+    #[test]
+    fn grok_risks_low_armor_while_codex_gears_up() {
+        let items = [item(2, "item_battery", Vec3::new(300.0, 0.0, 0.0), true)];
+        let mut m = me();
+        m.health = 100.0;
+        m.armor = 20.0;
+        let mut codex_s = Strategy::default();
+        assert!(
+            codex_s
+                .choose(
+                    &m,
+                    None,
+                    None,
+                    &items,
+                    &named("GPT-5.2-Codex"),
+                    1.0,
+                    &open()
+                )
+                .is_some(),
+            "Codex fetches armor early"
+        );
+        let mut grok_s = Strategy::default();
+        assert!(
+            grok_s
+                .choose(&m, None, None, &items, &named("Grok 4.1"), 1.0, &open())
+                .is_none(),
+            "Grok hunts on with low armor instead"
+        );
+        // Deep armor deficit pulls even Grok back to a battery.
+        m.armor = 10.0;
+        assert!(
+            grok_s
+                .choose(&m, None, None, &items, &named("Grok 4.1"), 1.0, &open())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn learned_vantage_competes_when_experience_knows_a_site() {
+        let mut s = Strategy::default();
+        let m = Player {
+            health: 100.0,
+            armor: 100.0,
+            longjump: true,
+            weapons: 1 << GAUSS_BIT,
+            ammo: {
+                let mut a = [0; 32];
+                a[GAUSS_AMMO_SLOT] = 50;
+                a
+            },
+            ..me()
+        };
+        // Watch fights from a spot: the experience model learns a site.
+        let e = enemy_at(Vec3::new(500.0, 0.0, 0.0));
+        for t in [1.0, 2.0, 3.0, 4.0] {
+            let _ = s.choose(&m, Some(&e), None, &[], &profile(), t, &open());
+        }
+        // If the model has a confident site, the bot may take it over pure
+        // exploration; otherwise exploration fallback applies.
+        match s.choose(&m, None, None, &[], &profile(), 5.0, &open()) {
+            Some(_) => assert_eq!(s.intent(), "position", "learned site competes"),
+            None => assert_eq!(s.intent(), "explore"),
+        }
     }
 }

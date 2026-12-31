@@ -39,6 +39,13 @@ const GAUSS_VBOOST: f32 = 420.0; // simulated recoil velocity, vertical
 const GAUSS_COOLDOWN: f32 = 2.0;
 const DODGE_RANGE: f32 = 500.0;
 const DODGE_PERIOD: f32 = 0.7; // seconds per strafe direction in combat
+// Optional bhop (never for gaps/LJ, those have their own paths).
+const BHOP_MIN_DIST: f32 = 350.0; // only when the goal is at least this far
+const BHOP_MIN_SPEED: f32 = 220.0; // and we already run at least this fast
+const BHOP_MAX_CHAIN: usize = 2; // at most this many hops before a breather
+const BHOP_REST: f32 = 4.0; // seconds of plain running after a hop chain
+const COMBAT_HOP_PERIOD: f32 = 3.0; // minimum seconds between combat hops
+const BHOP_MIN_COURSE_GAIN: f32 = 0.85; // velocity must carry us mostly forward
 const STUCK_TIME: f32 = 1.0; // seconds of no progress before unstuck kicks in
 const STUCK_SPEED: f32 = 5.0; // slower than this (u/s) counts as no progress
 
@@ -107,6 +114,10 @@ pub struct Movement {
     dodge_t: f32,
     stuck_t: f32,
     last_pos: Vec3,
+    hop_cd: f32,      // >0: plain-run-only window after a bhop chain
+    hop_chain: usize, // consecutive optional hops so far
+    hopped: bool,     // emitted a hop on the previous frame(s), no lift-off yet
+    dodge_cd: f32,    // shared combat-dodge cooldown, gates hops in combat too
     gauss_cd: f32,
     gauss_charge: f32, // >0 while charging the gauss secondary
     gauss_aim: Vec3,
@@ -118,6 +129,13 @@ impl Movement {
         let dt = input.dt.max(1e-4);
         self.gauss_cd = (self.gauss_cd - dt).max(0.0);
         self.lj_cd = (self.lj_cd - dt).max(0.0);
+        if input.on_ground {
+            self.hop_cd = (self.hop_cd - dt).max(0.0);
+        }
+        self.dodge_cd = (self.dodge_cd - dt).max(0.0);
+        if !input.on_ground {
+            self.hopped = false; // lift-off happened: a new hop may be queued
+        }
 
         let mut m = Motion::default();
         let to_dest = input.destination - input.pos;
@@ -166,7 +184,7 @@ impl Movement {
                 IN_MOVELEFT
             };
             m.buttons |= IN_BACK;
-            if self.stuck_t > 1.5 {
+            if self.stuck_t > 1.5 && !self.hopped {
                 m.buttons |= IN_JUMP;
             }
             return m;
@@ -228,9 +246,17 @@ impl Movement {
                 } else {
                     0
                 };
-                if input.on_ground && speed > 220.0 {
-                    // keep momentum while dodging: hop, bhop continues in air
+                if input.on_ground
+                    && speed > BHOP_MIN_SPEED
+                    && !self.hopped
+                    && self.dodge_cd <= 0.0
+                    && self.hop_cd <= 0.0
+                {
+                    // keep momentum while dodging: an occasional hop, not every
+                    // ground touch. One combat hop per COMBAT_HOP_PERIOD.
                     m.buttons |= IN_JUMP;
+                    self.hopped = true;
+                    self.dodge_cd = COMBAT_HOP_PERIOD;
                 }
                 return m;
             }
@@ -373,21 +399,65 @@ impl Movement {
         } else {
             0
         };
-        // Bhop: hop immediately on landing while running a long way.
-        if speed > 220.0 && dist > 250.0 {
-            m.buttons |= IN_JUMP;
+        self.optional_hop(input, dir, dist, speed, m);
+    }
+
+    /// Optional bhop for long, straight, already-fast runs. Strictly a
+    /// convenience: mandatory jumps (gaps, LJ, ledges, unstuck, ladders) never
+    /// go through here.
+    fn optional_hop(&mut self, input: &Input, dir: Vec3, dist: f32, speed: f32, m: &mut Motion) {
+        // One hop until we actually leave the ground; no hops during the rest
+        // window; the budget caps the chain.
+        if self.hopped || self.hop_cd > 0.0 || speed < BHOP_MIN_SPEED || dist < BHOP_MIN_DIST {
+            return;
+        }
+        // Skip the hop when heading badly off-course: the jump would carry us
+        // away and gain nothing.
+        let vel_flat = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
+        if speed >= 1.0 && vel_flat.dot(dir) / speed < BHOP_MIN_COURSE_GAIN {
+            return;
+        }
+        m.buttons |= IN_JUMP;
+        self.hopped = true;
+        self.hop_chain += 1;
+        self.dodge_cd = self.dodge_cd.max(DODGE_PERIOD); // share the combat budget
+        if self.hop_chain >= BHOP_MAX_CHAIN {
+            // Second consecutive hop: rest starts right now.
+            self.hop_cd = BHOP_REST;
+            self.hop_chain = 0;
         }
     }
 
-    /// Air control: zero forward, sidestep toward the side of the target to gain speed.
+    /// Air control: correct toward the target using the actual velocity.
+    /// Keeps the classic sidestep strafe for speed, brakes when flying past.
     fn air(&self, input: &Input, dir: Vec3, speed: f32, m: &mut Motion) {
         let (f, s) = body_move(dir, input.yaw, input.max_speed);
-        m.side = if speed > 150.0 {
-            s.signum() * input.max_speed
+        let to_dest = input.destination - input.pos;
+        let dist = Vec3::new(to_dest.x, to_dest.y, 0.0).length();
+        let vel = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
+        let along = vel.dot(dir); // horizontal speed toward the target
+        if speed > 50.0 && along > dist {
+            // Overshoot: velocity already carries us past the target.
+            // Brake against the velocity, ramped so float jitter near the
+            // threshold cannot jerk the wishdir between frames.
+            let brake = ((along - dist) / (input.max_speed * 0.5)).min(1.0);
+            let (bf, bs) = body_move(-vel / speed, input.yaw, input.max_speed);
+            m.forward = bf * brake;
+            m.side = bs * brake;
+        } else if speed > 150.0 {
+            // Air strafe: full sidestep toward the target's side. A deadband
+            // instead of signum() so a target nearly dead ahead (s ~ +/-0)
+            // yields no sidestep instead of a full one.
+            m.side = if s.abs() > input.max_speed * 0.05 {
+                s.signum() * input.max_speed
+            } else {
+                0.0
+            };
+            m.forward = 0.0;
         } else {
-            s
-        };
-        m.forward = if speed > 150.0 { 0.0 } else { f };
+            m.side = s;
+            m.forward = f;
+        }
         m.buttons |= if m.side > 0.0 {
             IN_MOVERIGHT
         } else if m.side < 0.0 {
@@ -395,7 +465,13 @@ impl Movement {
         } else {
             0
         };
-        m.buttons |= if m.forward > 0.0 { IN_FORWARD } else { 0 };
+        m.buttons |= if m.forward > 0.0 {
+            IN_FORWARD
+        } else if m.forward < 0.0 {
+            IN_BACK
+        } else {
+            0
+        };
     }
 
     /// Ladder climbing: push toward the wall, upmove by target height, jump off at the top.
@@ -777,6 +853,64 @@ mod tests {
     }
 
     #[test]
+    fn straight_ahead_jump_does_not_sidestep() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        // Flying straight at the target: s is exactly 0, no strafe either way
+        // (the old signum(+/-0.0) produced a full sidestep here).
+        let inp = Input {
+            on_ground: false,
+            ..input(
+                Vec3::new(0.0, 0.0, 40.0),
+                Vec3::new(300.0, 0.0, 0.0),
+                Vec3::new(500.0, 0.0, 0.0),
+                0.0,
+            )
+        };
+        let m = mv.step(&inp, &geo);
+        assert_eq!(m.side, 0.0, "dead-ahead target needs no sidestep");
+        assert_eq!(m.forward, 0.0);
+        assert!(!has(&m, IN_MOVELEFT) && !has(&m, IN_MOVERIGHT));
+    }
+
+    #[test]
+    fn overshoot_brakes_against_velocity() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        // Target is 100 u ahead but we fly at 300 u/s straight at it:
+        // correction must push against the velocity, not strafe.
+        let inp = Input {
+            on_ground: false,
+            ..input(
+                Vec3::new(0.0, 0.0, 40.0),
+                Vec3::new(300.0, 0.0, 0.0),
+                Vec3::new(100.0, 0.0, 0.0),
+                0.0,
+            )
+        };
+        let m = mv.step(&inp, &geo);
+        assert!(m.forward < 0.0, "must brake forward, got {}", m.forward);
+        assert!(has(&m, IN_BACK));
+        assert_eq!(m.side, 0.0);
+    }
+
+    #[test]
+    fn bhop_skips_when_off_course() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        // Long run, plenty of speed, but velocity points mostly across the
+        // course: no bhop, it would carry us off-course.
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 400.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP), "off-course ground speed must not bhop");
+    }
+
+    #[test]
     fn dodge_strafes_and_flips() {
         let geo = Mock::flat();
         let mut mv = Movement::default();
@@ -1102,6 +1236,193 @@ mod tests {
             }
         }
         panic!("holding at the edge too long must slide sideways");
+    }
+
+    /// dt .01, speed 270 ground/air cycles: at most BHOP_MAX_CHAIN hops, then
+    /// at least BHOP_REST seconds of grounded frames with no hop.
+    #[test]
+    fn bhop_limited_to_two_hops_then_rest() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(270.0, 0.0, 0.0),
+            Vec3::new(4000.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.dt = 0.01;
+        let frame_rest = (BHOP_REST / inp.dt) as usize;
+        let mut chain = 0usize; // consecutive hops since the last full rest
+        let mut rest_run = 0usize; // consecutive grounded no-hop frames
+        for _ in 0..2000 {
+            let m = mv.step(&inp, &geo);
+            let jump = has(&m, IN_JUMP);
+            if jump {
+                if rest_run >= frame_rest {
+                    chain = 0; // the rest window earned a fresh budget
+                }
+                assert!(
+                    chain < BHOP_MAX_CHAIN,
+                    "hop #{} in a row after only {} grounded rest frames (need {})",
+                    chain + 1,
+                    rest_run,
+                    frame_rest
+                );
+                chain += 1;
+                rest_run = 0;
+                inp.on_ground = false; // the game leaves the ground
+            } else if inp.on_ground {
+                rest_run += 1;
+            } else {
+                inp.on_ground = true; // land after some air time
+            }
+            inp.pos.x += 270.0 * inp.dt;
+        }
+        assert!(
+            chain >= BHOP_MAX_CHAIN,
+            "expected bhop cycles, got {}",
+            chain
+        );
+        assert!(
+            rest_run > 0,
+            "long run must end in a rest window, not more hops"
+        );
+    }
+
+    #[test]
+    fn bhop_needs_a_far_goal_256_does_not_hop() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(270.0, 0.0, 0.0),
+            Vec3::new(256.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP), "256-unit roam: plain run, no hop");
+    }
+
+    #[test]
+    fn bhop_requires_on_course_velocity() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(60.0, 264.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP), "crossways speed must not trigger a hop");
+    }
+
+    #[test]
+    fn combat_hops_are_spaced_not_every_landing() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(270.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.threat = Some(Vec3::new(250.0, 0.0, 0.0));
+        inp.dt = 0.01;
+        let mut jumps = 0;
+        let mut min_gap = usize::MAX;
+        let mut since_jump = usize::MAX;
+        for _ in 0..1000 {
+            let m = mv.step(&inp, &geo);
+            if has(&m, IN_JUMP) {
+                jumps += 1;
+                min_gap = min_gap.min(since_jump);
+                since_jump = 0;
+                inp.on_ground = false; // the game leaves the ground
+            } else {
+                since_jump = since_jump.saturating_add(1);
+                inp.on_ground = true;
+            }
+        }
+        assert!(jumps > 0, "combat keeps some momentum hops");
+        assert!(
+            min_gap >= (COMBAT_HOP_PERIOD / inp.dt) as usize,
+            "combat hops must respect the {} s cooldown, got every {} frames",
+            COMBAT_HOP_PERIOD,
+            min_gap
+        );
+    }
+
+    #[test]
+    fn slow_combat_never_hops() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.threat = Some(Vec3::new(250.0, 0.0, 0.0));
+        inp.dt = 0.01;
+        for _ in 0..300 {
+            assert!(
+                !has(&mv.step(&inp, &geo), IN_JUMP),
+                "slow combat strafe must not jump"
+            );
+        }
+    }
+
+    #[test]
+    fn grounded_bot_never_repeats_a_hop() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(270.0, 0.0, 0.0),
+            Vec3::new(4000.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.dt = 0.01;
+        let mut jumps = 0;
+        for _ in 0..500 {
+            if has(&mv.step(&inp, &geo), IN_JUMP) {
+                jumps += 1;
+            }
+        }
+        assert_eq!(jumps, 1, "stuck on the ground: one hop, then no spam");
+    }
+
+    #[test]
+    fn mandatory_gap_jump_works_while_bhop_is_resting() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(270.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.dt = 0.01;
+        inp.longjump = true;
+        // Burn the bhop budget on flat ground first.
+        inp.pos = Vec3::new(-800.0, 0.0, 0.0);
+        for _ in 0..4 {
+            let m = mv.step(&inp, &geo);
+            if has(&m, IN_JUMP) {
+                inp.on_ground = false;
+                break;
+            }
+            inp.pos.x += 270.0 * inp.dt;
+        }
+        inp.on_ground = true;
+        inp.pos = Vec3::new(60.0, 0.0, 0.0);
+        inp.velocity = Vec3::new(300.0, 0.0, 0.0);
+        let m = mv.step(&inp, &geo);
+        assert!(
+            has(&m, IN_DUCK),
+            "mandatory longjump over a gap ignores the bhop rest window"
+        );
     }
 
     #[test]

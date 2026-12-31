@@ -1,0 +1,834 @@
+//! Persistent combat experience: per-profile spatial memory of kills,
+//! danger, vantage points and travel corridors. Learn from own events only
+//! (own kills, own damage, genuinely observed sightings); no omniscience.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use glam::Vec3;
+
+use crate::world::{Geometry, Item, Player, Profile};
+
+/// Spatial cell size (Quake units).
+const CELL: f32 = 128.0;
+/// Enemy moves faster than this (gauss boost / longjump): corridor traffic.
+const FAST_SPEED: f32 = 400.0;
+/// Ordinary run speed (270): repeated passes still build traffic.
+const RUN_SPEED: f32 = 200.0;
+/// A previous enemy mark older than this no longer measures real speed.
+const PREV_KEEP_S: f32 = 5.0;
+/// Same encounter while the enemy stays put or we re-observe within this gap.
+const ENCOUNTER_GAP: f32 = 2.0;
+const ENCOUNTER_MOVE: f32 = 160.0;
+/// Continuous empty seconds at a spot after which it is skipped until a
+/// fresh contact (sighting, kill or visible visit) resets the counter.
+const EMPTY_LIMIT_S: f32 = 10.0;
+/// Max seconds credited to a single visit call (guards against time jumps).
+const EMPTY_GAP_CAP_S: f32 = 1.0;
+/// Brain holds within this radius of the goal; visits inside it count for
+/// the cell even if the coordinates land in a neighbouring cell.
+const VISIT_RADIUS: f32 = 48.0;
+/// Hotspot grid: static spots (Gauss/LJ pads, crossings) enemies revisit.
+const HOT_CELL: f32 = 64.0;
+const HOTSPOT_MATURE: u32 = 3;
+const MAX_HOTSPOTS: usize = 64;
+/// Hard cap on persisted/tracked cells; save keeps the highest-scoring.
+const MAX_CELLS: usize = 2048;
+/// Score below this is not a worthwhile experience goal.
+const MIN_SCORE: f32 = 20.0;
+/// Serialization: 10 f32 + 2 u32 per cell.
+const CELL_BYTES: usize = 48;
+/// File format version.
+const VERSION: u32 = 2;
+
+fn cell_key(p: Vec3, size: f32) -> (i32, i32, i32) {
+    (
+        (p.x / size).floor() as i32,
+        (p.y / size).floor() as i32,
+        (p.z / size).floor() as i32,
+    )
+}
+
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[derive(Clone, Debug, Default)]
+struct Cell {
+    /// Representative grounded bot position for this cell.
+    pos: Vec3,
+    /// Where movement was observed from here; intercept/watch anchor.
+    traffic_pos: Vec3,
+    /// EMA reward for firing/killing from here (grounded firing position).
+    kills: f32,
+    /// EMA of distinct enemy encounters observed from here (vantage).
+    vantage: f32,
+    /// Observed throughput: repeated passes, fast movers, runs at hotspots.
+    traffic: f32,
+    /// 0..100, from damage taken here.
+    danger: f32,
+    visits: u32,
+    seen: u32,
+    /// Continuous seconds of no contact while we are at/holding this spot;
+    /// transient, never persisted (fresh contact resets it).
+    empty_seconds: f32,
+    /// Time anchor for visit deltas; transient, never persisted.
+    last_touch: f32,
+}
+
+impl Cell {
+    /// Learned magnitude. No decay for time away from the spot: erosion
+    /// happened in past sessions and is already baked into the EMAs, so
+    /// experience stays attractive right after a restart.
+    fn value(&self) -> f32 {
+        self.kills * 0.5 + self.vantage * 0.35 + self.traffic * 0.4
+    }
+}
+
+/// Spatial experience memory for one bot profile on one map.
+#[derive(Debug, Default)]
+pub(crate) struct Experience {
+    cells: HashMap<(i32, i32, i32), Cell>,
+    /// Revisited movement spots (Gauss/LJ pads, crossings): pos + pass count.
+    hotspots: HashMap<(i32, i32, i32), (Vec3, u32)>,
+    clock: f32,
+    // Current tracked encounter (dedup frame spam, measure sustained speed).
+    enc_from: Vec3,
+    enc_last: f32,
+    /// Real previous enemy mark for speed, or None before first contact /
+    /// after the trail went cold.
+    prev: Option<(Vec3, f32)>,
+}
+
+impl Experience {
+    fn touch(&mut self, key: (i32, i32, i32), pos: Vec3, now: f32) -> &mut Cell {
+        let cell = self.cells.entry(key).or_insert_with(|| Cell {
+            pos,
+            ..Cell::default()
+        });
+        cell.last_touch = now;
+        cell
+    }
+
+    pub(crate) fn sight(&mut self, origin: Vec3, enemy: Vec3, now: f32) {
+        if !finite(origin) || !finite(enemy) || !now.is_finite() || now < 0.0 {
+            return;
+        }
+        self.clock = self.clock.max(now);
+        // Frame spam / same standing enemy: only a fresh encounter counts.
+        // Movement is measured from the encounter start, so a mover crossing
+        // the threshold opens a new encounter even between frames.
+        let gap = if self.enc_last.is_finite() {
+            now - self.enc_last
+        } else {
+            f32::INFINITY
+        };
+        let moved = enemy.distance(self.enc_from);
+        let fresh = !self.enc_last.is_finite() || gap >= ENCOUNTER_GAP || moved >= ENCOUNTER_MOVE;
+        if !fresh {
+            self.enc_last = now;
+            return; // re-observation of a known encounter: no reward spam
+        }
+        // Speed only from a real, recent previous mark — never from zero.
+        let speed = match self.prev {
+            Some((p, t)) if now > t && now - t <= PREV_KEEP_S => enemy.distance(p) / (now - t),
+            _ => 0.0,
+        };
+        self.prev = Some((enemy, now));
+        let fast = speed > FAST_SPEED;
+        let running = speed >= RUN_SPEED; // plain 270 run counts
+        let dir = (enemy - self.enc_from).normalize_or_zero();
+        // Movement heading into a known hotspot (approach to Gauss/LJ pad).
+        let approaching = dir != Vec3::ZERO
+            && self.hotspots.values().any(|(p, n)| {
+                *n >= HOTSPOT_MATURE
+                    && p.distance(enemy) < 384.0
+                    && (p - enemy).normalize_or_zero().dot(dir) > 0.5
+            });
+        self.enc_from = enemy;
+        self.enc_last = now;
+
+        // Revisited static spot: enemies come back here (Gauss/LJ, crossings).
+        let hot = cell_key(enemy, HOT_CELL);
+        if let Some((p, n)) = self.hotspots.get_mut(&hot) {
+            *p = enemy;
+            *n = n.saturating_add(1);
+        } else if self.hotspots.len() < MAX_HOTSPOTS {
+            self.hotspots.insert(hot, (enemy, 1));
+        }
+
+        let key = cell_key(origin, CELL);
+        let cell = self.touch(key, origin, now);
+        cell.seen += 1;
+        cell.vantage = (cell.vantage * 0.9 + 1.0).min(20.0);
+        cell.empty_seconds = 0.0; // fresh contact at this exact spot
+        cell.traffic_pos = enemy; // observe point kept apart from bot position
+        // Traffic: frequent passes count even at plain run speed; fast
+        // movers and runs into known hotspots weigh more.
+        let mut t = 0.0f32;
+        if running {
+            t += 0.5;
+        }
+        if fast {
+            t += 2.0;
+        }
+        if approaching {
+            t += 1.5;
+        }
+        cell.traffic = (cell.traffic * 0.85 + t).min(20.0);
+    }
+
+    pub(crate) fn kill(&mut self, pos: Vec3) {
+        if !finite(pos) {
+            return;
+        }
+        let now = self.clock;
+        let cell = self.touch(cell_key(pos, CELL), pos, now);
+        cell.kills = (cell.kills * 0.9 + 10.0).min(30.0);
+        cell.empty_seconds = 0.0; // enemy was right here moments ago
+    }
+
+    pub(crate) fn hurt(&mut self, pos: Vec3, amount: f32) {
+        if !finite(pos) || !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        let cell = self.touch(cell_key(pos, CELL), pos, self.clock);
+        cell.danger = (cell.danger + amount.clamp(0.0, 100.0) * 0.5).min(100.0);
+        // Getting shot here means this spot is exposed, not a good vantage.
+        cell.vantage *= 0.9;
+    }
+
+    pub(crate) fn visit(&mut self, pos: Vec3, visible: bool, now: f32) {
+        if !finite(pos) || !now.is_finite() || now < 0.0 {
+            return;
+        }
+        self.clock = self.clock.max(now);
+        // Only refresh statistics for cells we already know; passing by an
+        // unknown spot must not fabricate experience data.
+        let (cx, cy, cz) = cell_key(pos, CELL);
+        // Brain holds within 48u of the goal, which can fall into a
+        // neighbouring cell: credit every known cell we actually stand at.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let cell = match self.cells.get_mut(&(cx + dx, cy + dy, cz + dz)) {
+                        Some(c) => c,
+                        None => continue,
+                    };
+                    if cell.pos.distance(pos) > VISIT_RADIUS {
+                        continue;
+                    }
+                    let delta = if cell.last_touch.is_finite() {
+                        (now - cell.last_touch).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    cell.last_touch = now;
+                    cell.visits += 1;
+                    if visible {
+                        cell.empty_seconds = 0.0; // we are here and can see
+                    } else {
+                        // Accumulate emptiness only while actually holding
+                        // this known spot, never for time spent elsewhere.
+                        cell.empty_seconds += delta.min(EMPTY_GAP_CAP_S);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Danger at a point: own damage history in the local 3x3x3 cells, 0..100.
+    pub(crate) fn danger(&self, pos: Vec3) -> f32 {
+        if !finite(pos) {
+            return 100.0;
+        }
+        let (cx, cy, cz) = cell_key(pos, CELL);
+        let mut d = 0.0f32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(cell) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
+                        let dist = cell.pos.distance_squared(pos);
+                        d += cell.danger * (-dist / (2.0 * CELL * CELL)).exp();
+                    }
+                }
+            }
+        }
+        d.min(100.0)
+    }
+
+    /// Best experience goal: world position and competitive score 0..120.
+    /// Costly geometry checks run only after the value filter.
+    pub(crate) fn best(
+        &self,
+        _me: &Player,
+        profile: &Profile,
+        _items: &[Item],
+        geo: &impl Geometry,
+    ) -> Option<(Vec3, f32)> {
+        let aggression = f32::from(profile.aggression).clamp(1.0, 10.0);
+        // Hold (low aggression): quiet vantages worth watching. Intercept:
+        // overlook cells over travel corridors, danger tolerated.
+        let hold = (10.0 - aggression) / 9.0;
+        let w_danger = 0.3 + hold * 0.6;
+        let w_vantage = 1.0 + hold * 2.0;
+        let mut w_traffic = 1.0 + (1.0 - hold) * 2.0;
+        // Character tuning on top of the aggression stance.
+        if profile.name.contains("Claude") {
+            w_traffic *= 0.5; // really distinguishes: much less intercept pull
+        }
+        if profile.name.contains("DeepSeek") {
+            w_traffic += 2.0; // hunts intercepts
+        }
+        let explore = hold * 0.6;
+
+        // Rank by the raw score; the clamp applies only to what we return,
+        // so ties at 120 stay deterministic.
+        let mut best: Option<(Vec3, f32, f32)> = None;
+        for cell in self.cells.values() {
+            // Held the spot with zero contact: bonuses shrink towards the
+            // 10s cliff, where the cell is skipped entirely until contact.
+            if cell.empty_seconds >= EMPTY_LIMIT_S {
+                continue;
+            }
+            let raw = cell.value();
+            if raw <= 0.1 {
+                continue;
+            }
+            let hold_mult = 1.0 - (cell.empty_seconds / EMPTY_LIMIT_S).clamp(0.0, 1.0) * 0.7;
+            let dist = _me.pos.distance(cell.pos);
+            // Staleness discounts every bonus alike; penalties stay absolute.
+            let mut score = 30.0
+                + raw * 6.0
+                + hold_mult
+                    * (cell.vantage * w_vantage * 2.0
+                        + cell.traffic * w_traffic * 3.0 // intercept corridor
+                        + explore * 8.0 / (1.0 + cell.visits as f32));
+            score -= self.danger(cell.pos) * w_danger;
+            score -= dist * 0.04;
+            if !score.is_finite() || score < MIN_SCORE {
+                continue;
+            }
+            if let Some((_, _, top)) = best {
+                if score <= top {
+                    continue; // value filter first; traces only for leaders
+                }
+            }
+            // Legs check in standing pose, no extra offset; skip cells we
+            // would be stuck inside, and outright hazards.
+            let hull = geo.hull(cell.pos, cell.pos, false);
+            if hull.start_solid || hull.all_solid || geo.hazardous(cell.pos) {
+                continue;
+            }
+            best = Some((cell.pos, score.clamp(0.0, 120.0), score));
+        }
+        best.map(|(pos, clamped, _)| (pos, clamped))
+    }
+
+    /// Point Brain should keep in view from `pos`: a previously observed
+    /// traffic anchor near this spot. Observation memory only — never used
+    /// for aiming or firing.
+    pub(crate) fn watch_target(&self, pos: Vec3) -> Option<Vec3> {
+        if !finite(pos) {
+            return None;
+        }
+        let (cx, cy, cz) = cell_key(pos, CELL);
+        let mut best: Option<(f32, Vec3)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(cell) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
+                        if cell.traffic >= 1.0 && cell.traffic_pos != Vec3::ZERO {
+                            if best.map_or(true, |(t, _)| cell.traffic > t) {
+                                best = Some((cell.traffic, cell.traffic_pos));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Bounded, versioned, atomic persistence. Transient timers are skipped;
+    /// only finite, clamped data is written. No PII: geometry numbers only.
+    pub(crate) fn save(&self, path: &Path) -> std::io::Result<()> {
+        // Storage budget: rank by value minus danger cost, keep the strongest.
+        let mut kept: Vec<(&(i32, i32, i32), &Cell)> = self.cells.iter().collect();
+        if kept.len() > MAX_CELLS {
+            kept.sort_by(|a, b| {
+                let w = |c: &Cell| c.value() - c.danger * 0.5;
+                w(b.1)
+                    .partial_cmp(&w(a.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            kept.truncate(MAX_CELLS);
+        }
+        let mut buf = Vec::with_capacity(12 + kept.len() * CELL_BYTES);
+        buf.extend_from_slice(b"PVXP");
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+        for (_, c) in kept {
+            for v in [
+                c.pos.x,
+                c.pos.y,
+                c.pos.z,
+                c.kills,
+                c.vantage,
+                c.traffic,
+                c.danger,
+                c.traffic_pos.x,
+                c.traffic_pos.y,
+                c.traffic_pos.z,
+            ] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&c.visits.to_le_bytes());
+            buf.extend_from_slice(&c.seen.to_le_bytes());
+        }
+        // Atomic replace: write sibling temp file, fsync, rename over target.
+        let tmp = path.with_extension("xp.tmp");
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)
+    }
+
+    pub(crate) fn load(path: &Path) -> io::Result<Self> {
+        let mut buf = Vec::new();
+        fs::File::open(path)?.read_to_end(&mut buf)?;
+        if buf.len() < 12 || &buf[0..4] != b"PVXP" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
+        }
+        let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        if version != VERSION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "version"));
+        }
+        let count = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        if count > MAX_CELLS || buf.len() < 12 + count * CELL_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "count"));
+        }
+        let mut me = Experience::default();
+        for i in 0..count {
+            let o = 12 + i * CELL_BYTES;
+            let f = |s: usize| f32::from_le_bytes(buf[o + s..o + s + 4].try_into().unwrap());
+            let pos = Vec3::new(f(0), f(4), f(8));
+            let cell = Cell {
+                pos,
+                traffic_pos: Vec3::new(f(28), f(32), f(36)),
+                kills: f(12).clamp(0.0, 30.0),
+                vantage: f(16).clamp(0.0, 20.0),
+                traffic: f(20).clamp(0.0, 20.0),
+                danger: f(24).clamp(0.0, 100.0),
+                visits: u32::from_le_bytes(buf[o + 40..o + 44].try_into().unwrap()),
+                seen: u32::from_le_bytes(buf[o + 44..o + 48].try_into().unwrap()),
+                empty_seconds: 0.0,
+                last_touch: 0.0,
+            };
+            // Invalid/nonfinite data: drop the cell rather than trust it.
+            if !finite(cell.pos)
+                || !finite(cell.traffic_pos)
+                || !cell.kills.is_finite()
+                || !cell.vantage.is_finite()
+                || !cell.traffic.is_finite()
+                || !cell.danger.is_finite()
+            {
+                continue;
+            }
+            me.cells.insert(cell_key(pos, CELL), cell);
+        }
+        Ok(me)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OpenGeo;
+    impl Geometry for OpenGeo {
+        fn trace(&self, _from: Vec3, to: Vec3) -> crate::world::Trace {
+            crate::world::Trace {
+                end: to,
+                fraction: 1.0,
+                ..Default::default()
+            }
+        }
+        fn hull(&self, _from: Vec3, to: Vec3, _duck: bool) -> crate::world::Trace {
+            crate::world::Trace {
+                end: to,
+                fraction: 1.0,
+                ..Default::default()
+            }
+        }
+        fn hazardous(&self, _p: Vec3) -> bool {
+            false
+        }
+    }
+
+    fn me(pos: Vec3) -> Player {
+        Player {
+            pos,
+            eye: pos + Vec3::Y * 64.0,
+            health: 100.0,
+            armor: 0.0,
+            alive: true,
+            ..Default::default()
+        }
+    }
+
+    fn profile(aggression: u8) -> Profile {
+        Profile {
+            name: "t".into(),
+            model: String::new(),
+            aim: 5,
+            aggression,
+            senses: 5,
+            chat: 1,
+        }
+    }
+
+    #[test]
+    fn learning_kill_reward_surfaces() {
+        let mut x = Experience::default();
+        let spot = Vec3::new(64.0, 64.0, 0.0);
+        x.kill(spot);
+        x.kill(spot);
+        let (pos, score) = x
+            .best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo)
+            .expect("kill site should be a goal");
+        assert_eq!(pos, spot);
+        assert!(score > MIN_SCORE && score <= 120.0);
+    }
+
+    #[test]
+    fn hurt_penalty_raises_danger_and_discounts() {
+        let mut x = Experience::default();
+        let spot = Vec3::new(0.0, 0.0, 0.0);
+        x.kill(spot);
+        let clean = x
+            .best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo)
+            .unwrap()
+            .1;
+        x.hurt(spot, 25.0);
+        x.hurt(spot, 25.0);
+        assert!(x.danger(spot) > 20.0);
+        let hurt = x
+            .best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo)
+            .unwrap()
+            .1;
+        assert!(hurt < clean, "danger must discount the goal");
+        assert_eq!(x.danger(Vec3::new(5000.0, 0.0, 0.0)), 0.0);
+    }
+
+    #[test]
+    fn run_speed_traffic_counts_and_fast_movers_bonus() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(128.0, 0.0, 256.0);
+        // 270 u/s runner observed every 100ms.
+        let mut t = 1.0f32;
+        while t < 4.0 {
+            x.sight(perch, Vec3::new(270.0 * (t - 1.0), 0.0, 0.0), t);
+            t += 0.1;
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert!(cell.traffic > 0.0, "plain 270 runs must build traffic");
+        let run_traffic = cell.traffic;
+        // Fast mover (gauss/LJ ~800 u/s): two real observations 0.5s apart.
+        let mut y = Experience::default();
+        y.sight(perch, Vec3::new(800.0, 0.0, 0.0), 1.0);
+        y.sight(perch, Vec3::new(1200.0, 0.0, 0.0), 1.5);
+        let fast_cell = y.cells.values().next().unwrap();
+        assert!(
+            fast_cell.traffic > run_traffic,
+            "fast mover outweighs a run: {} vs {}",
+            fast_cell.traffic,
+            run_traffic
+        );
+    }
+
+    #[test]
+    fn vantage_from_sightings_not_at_enemy_location() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(128.0, 0.0, 256.0);
+        for t in 0..5 {
+            x.sight(
+                perch,
+                Vec3::new(600.0 + 200.0 * t as f32, 0.0, 0.0),
+                1.0 + t as f32,
+            );
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert!(cell.vantage > 0.0 && cell.traffic > 0.0);
+        let (pos, _) = x.best(&me(perch), &profile(9), &[], &OpenGeo).unwrap();
+        assert_eq!(pos, perch, "goal is the overlook, never the enemy spot");
+        // Watch target is the latest observed traffic point, kept from bot
+        // position.
+        assert_eq!(x.watch_target(perch), Some(Vec3::new(1400.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn repeat_sightings_do_not_spam() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(0.0, 0.0, 0.0);
+        let enemy = Vec3::new(300.0, 0.0, 0.0);
+        for i in 0..100 {
+            x.sight(perch, enemy, i as f32 * 0.05); // 5s of frame spam
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert_eq!(cell.seen, 1, "same encounter must count once");
+    }
+
+    #[test]
+    fn empty_spot_excluded_until_fresh_contact() {
+        let mut x = Experience::default();
+        let spot = Vec3::new(0.0, 0.0, 0.0);
+        x.kill(spot);
+        // Pile up traffic well past any threshold, including repeated
+        // re-observations of the same pass.
+        for i in 0..30 {
+            x.sight(spot, Vec3::new(900.0 * i as f32, 0.0, 0.0), 1.0 + i as f32);
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert!(cell.traffic > 5.0, "traffic must be substantial");
+        // Hold ~6s empty first: bonuses already sag before the cliff.
+        for i in 0..6 {
+            x.visit(spot, false, 40.0 + i as f32);
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert!(cell.empty_seconds > 1.0 && cell.empty_seconds < 10.0);
+        // Keep holding empty: at 10s the cliff excludes the spot entirely.
+        for i in 6..14 {
+            x.visit(spot, false, 40.0 + i as f32);
+        }
+        let cell = x.cells.values().next().unwrap();
+        assert!(cell.empty_seconds >= 10.0);
+        assert!(
+            x.best(&me(spot), &profile(9), &[], &OpenGeo).is_none(),
+            "empty spot is skipped even with heavy traffic"
+        );
+        // Fresh contact restores it immediately.
+        x.kill(spot);
+        assert!(x.best(&me(spot), &profile(9), &[], &OpenGeo).is_some());
+        // Sag is observable below the clamp on a modest cell: 6s held
+        // empty scores visibly lower than the same spot right after contact.
+        let mut y = Experience::default();
+        let spot2 = Vec3::new(1024.0, 0.0, 0.0);
+        y.kill(spot2);
+        let f2 = y.best(&me(spot2), &profile(9), &[], &OpenGeo).unwrap().1;
+        assert!(f2 < 120.0);
+        for i in 0..6 {
+            y.visit(spot2, false, 20.0 + i as f32);
+        }
+        let m2 = y.best(&me(spot2), &profile(9), &[], &OpenGeo).unwrap().1;
+        assert!(m2 < f2, "gradual empty falloff before the 10s cliff");
+    }
+
+    #[test]
+    fn attracts_after_restart_without_any_contact() {
+        let dir = std::env::temp_dir().join("paravibe_xp_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("attract.xp");
+        let _ = std::fs::remove_file(&path);
+        let mut x = Experience::default();
+        let spot = Vec3::new(256.0, -128.0, 0.0);
+        x.kill(spot);
+        x.sight(spot, Vec3::new(900.0, 0.0, 0.0), 1.0);
+        x.save(&path).unwrap();
+        let mut y = Experience::load(&path).unwrap();
+        // Only a blind visit somewhere else, no sight/kill at all.
+        y.visit(Vec3::new(2000.0, 2000.0, 0.0), false, 500.0);
+        let (pos, score) = y.best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo).unwrap();
+        assert_eq!(pos, spot, "learned spot must attract after restart");
+        assert!(score > MIN_SCORE);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn holding_near_goal_resets_emptiness_across_cell_boundary() {
+        let mut x = Experience::default();
+        // Goal near a cell border; Brain stands 48u away in the next cell.
+        let spot = Vec3::new(126.0, 126.0, 0.0);
+        let stand = spot + Vec3::new(48.0, 0.0, 0.0); // x=174 -> other cell
+        assert_ne!(cell_key(spot, CELL), cell_key(stand, CELL));
+        x.kill(spot);
+        for i in 0..12 {
+            x.visit(spot, false, 1.0 + i as f32); // build emptiness
+        }
+        assert!(x.cells.values().next().unwrap().empty_seconds > 5.0);
+        // Holding within 48u of the goal in the neighbouring cell counts.
+        x.visit(stand, true, 20.0);
+        let cell = x.cells.values().next().unwrap();
+        assert_eq!(cell.empty_seconds, 0.0, "visit near goal must reset");
+    }
+
+    #[test]
+    fn character_names_tune_weights() {
+        let mut x = Experience::default();
+        let vantage_spot = Vec3::new(0.0, 0.0, 0.0);
+        let traffic_spot = Vec3::new(1024.0, 0.0, 0.0);
+        // Vantage-only spot: quiet sightings.
+        for i in 0..40 {
+            x.sight(
+                vantage_spot,
+                Vec3::new(30.0 * i as f32, 0.0, 300.0),
+                1.0 + i as f32 * 2.0,
+            );
+        }
+        // Traffic-heavy spot: fast corridor passes.
+        for i in 0..8 {
+            x.sight(
+                traffic_spot,
+                Vec3::new(1000.0 + 900.0 * i as f32, 0.0, 0.0),
+                100.0 + i as f32,
+            );
+        }
+        let named = |name: &str, aggression: u8| Profile {
+            name: name.into(),
+            model: String::new(),
+            aim: 5,
+            aggression,
+            senses: 5,
+            chat: 1,
+        };
+        let claude = x
+            .best(&me(vantage_spot), &named("Claude", 5), &[], &OpenGeo)
+            .unwrap()
+            .0;
+        let deepseek = x
+            .best(&me(vantage_spot), &named("DeepSeek", 5), &[], &OpenGeo)
+            .unwrap()
+            .0;
+        assert_eq!(claude, vantage_spot, "Claude prefers the vantage");
+        assert_eq!(deepseek, traffic_spot, "DeepSeek prefers the intercept");
+    }
+
+    #[test]
+    fn invalid_inputs_ignored() {
+        let mut x = Experience::default();
+        x.sight(Vec3::NAN, Vec3::ZERO, 1.0);
+        x.sight(Vec3::ZERO, Vec3::ONE * f32::INFINITY, 1.0);
+        x.sight(Vec3::ZERO, Vec3::ONE, -1.0);
+        x.kill(Vec3::NAN);
+        x.hurt(Vec3::ZERO, -1.0);
+        x.hurt(Vec3::ZERO, f32::NAN);
+        x.visit(Vec3::ONE * f32::INFINITY, true, 0.0);
+        assert_eq!(x.len(), 0);
+        assert_eq!(x.danger(Vec3::NAN), 100.0);
+        assert_eq!(x.watch_target(Vec3::NAN), None);
+    }
+
+    #[test]
+    fn cross_restart_roundtrip_and_corruption() {
+        let dir = std::env::temp_dir().join("paravibe_xp_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spot.xp");
+        let _ = std::fs::remove_file(&path);
+        let mut x = Experience::default();
+        let spot = Vec3::new(256.0, -128.0, 0.0);
+        x.kill(spot);
+        x.hurt(spot, 40.0);
+        // Two genuine corridor observations feed traffic before saving.
+        x.sight(spot, Vec3::new(900.0, 0.0, 0.0), 1.0);
+        x.sight(spot, Vec3::new(1300.0, 0.0, 0.0), 1.5);
+        x.visit(spot, true, 2.0);
+        x.save(&path).unwrap();
+        let mut y = Experience::load(&path).unwrap();
+        assert_eq!(y.len(), x.len());
+        assert!((y.danger(spot) - x.danger(spot)).abs() < 1e-4);
+        // Late map time after restart: experience must still be usable.
+        y.sight(spot, Vec3::new(1600.0, 0.0, 0.0), 500.0);
+        y.sight(spot, Vec3::new(2000.0, 0.0, 0.0), 500.5);
+        let (pos, score) = y.best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo).unwrap();
+        assert_eq!(pos, spot);
+        assert!(
+            score > MIN_SCORE,
+            "load must not strand experience at now=500"
+        );
+        // Watch anchor and learned traffic survive persistence, grounded in
+        // several real observations (not a single point).
+        assert_eq!(y.watch_target(spot), Some(Vec3::new(2000.0, 0.0, 0.0)));
+        let loaded = y.cells.values().next().unwrap();
+        assert!(loaded.traffic > 0.0 && loaded.seen >= 2);
+        // Corrupt file is rejected, not silently accepted.
+        std::fs::write(&path, b"NOPEgarbage").unwrap();
+        assert!(Experience::load(&path).is_err());
+    }
+
+    #[test]
+    fn hazards_and_stuck_cells_rejected() {
+        struct Deadly;
+        impl Geometry for Deadly {
+            fn trace(&self, _f: Vec3, to: Vec3) -> crate::world::Trace {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 1.0,
+                    ..Default::default()
+                }
+            }
+            fn hull(&self, _f: Vec3, to: Vec3, _d: bool) -> crate::world::Trace {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 1.0,
+                    ..Default::default()
+                }
+            }
+            fn hazardous(&self, _p: Vec3) -> bool {
+                true
+            }
+        }
+        struct Solid {
+            hits: std::cell::Cell<u32>,
+        }
+        impl Geometry for Solid {
+            fn trace(&self, _f: Vec3, to: Vec3) -> crate::world::Trace {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 1.0,
+                    ..Default::default()
+                }
+            }
+            fn hull(&self, from: Vec3, to: Vec3, _d: bool) -> crate::world::Trace {
+                let stuck = from.x < 256.0;
+                self.hits.set(self.hits.get() + u32::from(stuck));
+                crate::world::Trace {
+                    end: to,
+                    fraction: if stuck { 0.0 } else { 1.0 },
+                    start_solid: stuck,
+                    all_solid: stuck,
+                    ..Default::default()
+                }
+            }
+            fn hazardous(&self, _p: Vec3) -> bool {
+                false
+            }
+        }
+        let mut x = Experience::default();
+        let spot = Vec3::new(0.0, 0.0, 0.0);
+        x.kill(spot);
+        assert!(x.best(&me(spot), &profile(5), &[], &Deadly).is_none());
+        let solid = Solid {
+            hits: std::cell::Cell::new(0),
+        };
+        // Stuck inside geometry: legs hull trace is solid at the cell itself.
+        assert!(solid.hull(spot, spot, false).start_solid);
+        // A separate cell far away stays selectable even when this one is solid.
+        let open = spot + Vec3::new(512.0, 0.0, 0.0);
+        x.kill(open);
+        let (pos, _) = x.best(&me(spot), &profile(5), &[], &solid).unwrap();
+        assert_eq!(pos, open);
+    }
+}

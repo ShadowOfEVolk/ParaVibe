@@ -20,8 +20,12 @@
 //!   truncated records are skipped on load.
 //! - `Route::default()` — per-bot state; `route.steer(&graph, pos, goal,
 //!   longjump, now, &geo) -> Vec3` — next world-space waypoint. `goal = None`
-//!   roams the least-visited nodes; stuck bots drop the blocking edge and
-//!   sidestep; an empty/unusable graph falls back to trace exploration.
+//!   roams the least-visited frontier nodes, keeping a committed target and
+//!   continuing the current heading (no purposeless U-turns); stuck bots drop
+//!   the blocking edge and sidestep; an empty/unusable graph falls back to
+//!   trace exploration. `route.steer_with_experience(..., &experience)`
+//!   layers the bot's persistent personal danger onto route costs and roam
+//!   target choice; plain `steer` routes without it.
 
 use std::cell::RefCell;
 /// Total order for floats so A* can use them as binary-heap keys.
@@ -78,8 +82,28 @@ const EXPLORE_LJ_DIST: f32 = 448.0;
 const ASTAR_MIN_INTERVAL: f32 = 0.2;
 /// Recent exploration targets remembered to avoid retracing our own path.
 const TRAIL_LEN: usize = 8;
+/// Nodes visited within this window are skipped when picking a roam target.
+const ROAM_FRESH_VISIT: f32 = 8.0;
+/// Clear line of sight up to this distance means walk straight at the goal.
+const DIRECT_GOAL_DIST: f32 = 240.0;
+/// Goal moves farther than this (or Some<->None): cached path is stale.
+const GOAL_CHANGE_DIST: f32 = 96.0;
+/// Seconds without closing in on the current waypoint before dropping the path.
+const WP_STALL_TIME: f32 = 2.0;
 /// Height of the head-level clearance probe above the feet trace.
 const HEAD_PROBE_Z: f32 = 48.0;
+/// Orbit detection: actively moving but confined within this radius of the
+/// anchor for ORBIT_TIME seconds means we are circling.
+const ORBIT_RADIUS_SQ: f32 = 180.0 * 180.0;
+const ORBIT_TIME: f32 = 4.0;
+/// Seconds to ignore the local goal after an orbit escape, so the fresh
+/// heading gets us out of the loop before the goal pulls us back in.
+const ORBIT_ESCAPE_TIME: f32 = 3.0;
+/// Chosen explore waypoints stay pinned this long while the way is clear:
+/// re-tracing every frame makes direction flip-flop when rays or A* jump.
+const PIN_TIME: f32 = 0.5;
+/// Getting this close to the pinned waypoint counts as arrival: pick fresh.
+const PIN_REACH_SQ: f32 = 48.0 * 48.0;
 
 fn cell(p: Vec3) -> (i32, i32, i32) {
     (
@@ -170,7 +194,11 @@ impl Graph {
         if dist + 8.0 < entry.cost {
             *entry = Edge { cost: dist, flags };
         }
-        self.adj.borrow_mut().entry(from).or_default().push(to);
+        let mut adj = self.adj.borrow_mut();
+        let list = adj.entry(from).or_default();
+        if !list.contains(&to) {
+            list.push(to);
+        }
     }
 
     fn remove_edge(&self, from: u32, to: u32) {
@@ -210,7 +238,7 @@ impl Graph {
         }
         let node = self.node_or_create(pos, now);
         let prev = self.slots.get_mut(&slot).map(|s| {
-            let p = (s.node, s.time);
+            let p = (s.node, s.pos, s.time);
             s.node = node;
             s.pos = pos;
             s.time = now;
@@ -227,15 +255,15 @@ impl Graph {
                     },
                 );
             }
-            Some((prev, prev_t)) => {
+            Some((prev, prev_pos, prev_t)) => {
                 let dt = now - prev_t;
                 if prev != node && dt > 0.0 && dt < 10.0 {
-                    // Reject teleports (death -> respawn, spawn jumps): any
-                    // plausible move stays under TELEPORT_SPEED units/s,
-                    // even a longjump or a fast drop (only upward speed is
-                    // speed-capped, so tall drops still connect).
-                    let (a, b) = (self.nodes[prev as usize].pos, self.nodes[node as usize].pos);
-                    let mv = b - a;
+                    // Reject teleports (death -> respawn, spawn jumps) using
+                    // the slot's actual consecutive positions: node centers
+                    // can sit 24+ units apart from a single small step, which
+                    // misread one frame of walking as teleport speed. Only
+                    // upward speed is capped, so tall drops still connect.
+                    let mv = pos - prev_pos;
                     let dh = Vec3::new(mv.x, mv.y, 0.0).length();
                     if dh / dt <= TELEPORT_SPEED && mv.z / dt <= TELEPORT_SPEED {
                         self.verify_transition(prev, node, geo);
@@ -285,7 +313,21 @@ impl Graph {
 
     /// A* from `start` to `goal`, cost = distance amplified by node danger,
     /// longjump edges skipped unless `allow_longjump`.
+    #[cfg(test)]
     fn astar(&self, start: u32, goal: u32, allow_longjump: bool, now: f32) -> Option<Vec<u32>> {
+        self.astar_with(start, goal, allow_longjump, now, None)
+    }
+
+    /// A* with an optional personal danger map layered onto the transient
+    /// graph danger: both scale edge cost the same way (capped each).
+    fn astar_with(
+        &self,
+        start: u32,
+        goal: u32,
+        allow_longjump: bool,
+        now: f32,
+        xp: Option<&crate::experience::Experience>,
+    ) -> Option<Vec<u32>> {
         if start == goal {
             return Some(vec![start, goal]);
         }
@@ -318,8 +360,10 @@ impl Graph {
                     Some(e) if allow_longjump || e.flags & FLAG_LONGJUMP == 0 => e,
                     _ => continue,
                 };
+                let p = self.nodes[next as usize].pos;
+                let personal = xp.map_or(0.0, |x| x.danger(p));
                 let dmul =
-                    1.0 + (self.danger_at(self.nodes[next as usize].pos, now) / 25.0).min(4.0);
+                    1.0 + (self.danger_at(p, now) / 25.0).min(4.0) + (personal / 25.0).min(4.0);
                 let ng = g + edge.cost * dmul;
                 if ng < *dist.get(&next).unwrap_or(&f32::INFINITY) {
                     dist.insert(next, ng);
@@ -339,6 +383,11 @@ impl Graph {
     /// True when no navpoints have been learned.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Number of verified edges (server diagnostics).
+    pub fn edge_count(&self) -> usize {
+        self.edges.borrow().len()
     }
 
     /// Save the graph as line-based text. Atomic: written to `path.tmp`, then
@@ -431,7 +480,11 @@ impl Graph {
                             flags: flags & FLAG_LONGJUMP,
                         },
                     );
-                    g.adj.borrow_mut().entry(a).or_default().push(b);
+                    let mut adj = g.adj.borrow_mut();
+                    let list = adj.entry(a).or_default();
+                    if !list.contains(&b) {
+                        list.push(b);
+                    }
                 }
                 _ => {} // unknown or corrupt line: skip (danger is match-local)
             }
@@ -467,6 +520,28 @@ pub struct Route {
     last_astar: Option<f32>,
     /// Total A* runs (test observability for the throttle).
     astar_calls: u32,
+    /// Goal the cached path was computed for.
+    last_goal: Option<Vec3>,
+    /// Stall tracking toward the current waypoint (`progress_best < 0` = unset).
+    progress_wp: u32,
+    progress_best: f32,
+    progress_since: f32,
+    /// Position we last left the ORBIT_RADIUS bubble from; circling watch.
+    anchor: Vec3,
+    anchor_since: f32,
+    /// Until this time the local goal is ignored: free roam out of a loop.
+    ignore_goal_until: f32,
+    /// Latched explore waypoint (see PIN_TIME) and its explore reach.
+    pinned: Option<Vec3>,
+    pinned_until: f32,
+    pinned_dist: f32,
+    /// Committed roam target node: kept until reached or stale, so free
+    /// exploration does not re-plan a new course at every junction.
+    roam_target: Option<u32>,
+    /// Node A* could not reach: skipped when picking the next roam target.
+    roam_skip: Option<u32>,
+    /// Smoothed recent movement direction (flat): prefer continuing forward.
+    momentum: Vec3,
 }
 
 impl Route {
@@ -486,6 +561,15 @@ impl Route {
     fn clear_path(&mut self) {
         self.path.clear();
         self.idx = 0;
+        self.pinned = None;
+        self.roam_target = None;
+    }
+
+    /// Latch an explore waypoint for PIN_TIME so steering stops dithering.
+    fn pin(&mut self, wp: Vec3, max_dist: f32, now: f32) {
+        self.pinned = Some(wp);
+        self.pinned_until = now + PIN_TIME;
+        self.pinned_dist = max_dist;
     }
 
     /// Trace-based exploration used when the graph has nothing useful.
@@ -499,6 +583,7 @@ impl Route {
         pos: Vec3,
         goal: Option<Vec3>,
         longjump: bool,
+        now: f32,
         geo: &impl Geometry,
     ) -> Vec3 {
         let max_dist = if longjump {
@@ -506,6 +591,18 @@ impl Route {
         } else {
             EXPLORE_DIST
         };
+        // Keep the chosen waypoint for a short window instead of re-tracing
+        // 16 rays every frame.
+        if let Some(p) = self.pinned {
+            if now < self.pinned_until
+                && self.pinned_dist == max_dist
+                && pos.distance_squared(p) > PIN_REACH_SQ
+                && geo.hull(pos, p, false).fraction >= CONNECT_FRACTION
+            {
+                return p;
+            }
+            self.pinned = None;
+        }
         let mut base = match goal {
             Some(g) => {
                 let d = g - pos;
@@ -523,10 +620,20 @@ impl Route {
                 }
             }
         };
-        if base.length_squared() < 1.0 {
+        if base.length_squared() < 1e-6 {
             base = Vec3::X;
         }
         base = base.normalize();
+        // Free roam with a committed heading: straight ahead still clear ->
+        // keep going instead of rescoring all candidates every frame.
+        if goal.is_none() && self.heading.length_squared() > 0.5 {
+            let t = geo.hull(pos, pos + base * max_dist, false);
+            if t.fraction >= CONNECT_FRACTION {
+                let wp = pos + base * max_dist;
+                self.pin(wp, max_dist, now);
+                return wp;
+            }
+        }
         let mut best: Option<(f32, Vec3, f32)> = None; // (score, dir, fraction)
         for step in 0..16u32 {
             let ang = (step as f32) * 22.5f32.to_radians() * if step % 2 == 1 { -1.0 } else { 1.0 };
@@ -569,7 +676,9 @@ impl Route {
             }
         }
         let Some((_, dir, frac)) = best else {
-            return pos + base * 32.0; // everything solid right ahead
+            let wp = pos + base * 32.0; // everything solid right ahead
+            self.pin(wp, max_dist, now);
+            return wp;
         };
         if goal.is_none() {
             self.heading = dir;
@@ -578,18 +687,21 @@ impl Route {
             self.trail.remove(0);
         }
         self.trail.push(pos);
-        if frac >= CONNECT_FRACTION {
+        let wp = if frac >= CONNECT_FRACTION {
             pos + dir * max_dist
         } else {
             // Commit to the most open direction for as far as it goes.
             pos + dir * (max_dist * frac - 24.0).max(48.0)
-        }
+        };
+        self.pin(wp, max_dist, now);
+        wp
     }
 
     /// Decide where to walk next: a world-space point. `goal = None` selects
     /// roaming (rotation between the least-recently-visited nodes). Detects
     /// stuck states and reacts by dropping the current edge and sidestepping.
     /// Falls back to trace exploration when the graph is empty or unusable.
+    #[cfg(test)]
     pub fn steer(
         &mut self,
         graph: &Graph,
@@ -599,13 +711,52 @@ impl Route {
         now: f32,
         geo: &impl Geometry,
     ) -> Vec3 {
+        let xp = crate::experience::Experience::default();
+        self.steer_with_experience(graph, pos, goal, longjump, now, geo, &xp)
+    }
+
+    /// Like `steer`, but routes with the bot's persistent personal experience:
+    /// individually dangerous spots amplify edge cost and safe detours win
+    /// over personally hazardous shortcuts.
+    pub fn steer_with_experience(
+        &mut self,
+        graph: &Graph,
+        pos: Vec3,
+        goal: Option<Vec3>,
+        longjump: bool,
+        now: f32,
+        geo: &impl Geometry,
+        experience: &crate::experience::Experience,
+    ) -> Vec3 {
         if !self.has_pos {
             self.has_pos = true;
             self.last_pos = pos;
+            self.anchor = pos;
+            self.anchor_since = now;
         }
 
+        if let Some(g) = goal.filter(|g| g.distance_squared(pos) < 16.0 * 16.0) {
+            self.anchor = pos;
+            self.anchor_since = now;
+            self.stuck_since = None;
+            self.clear_path();
+            return g;
+        }
+        let moved_sq = pos.distance_squared(self.last_pos);
+        // Smoothed movement heading, used to prefer forward continuation and
+        // avoid purposeless U-turns when the current leg ends.
+        let step = pos - self.last_pos;
+        let flat_step = Vec3::new(step.x, step.y, 0.0);
+        if flat_step.length_squared() > 1.0 {
+            let d = flat_step.normalize();
+            self.momentum = if self.momentum.length_squared() > 0.5 {
+                (self.momentum * 0.7 + d * 0.3).normalize()
+            } else {
+                d
+            };
+        }
         // Stuck detection: little movement over STUCK_TIME seconds.
-        if pos.distance_squared(self.last_pos) >= STUCK_MOVE_SQ {
+        if moved_sq >= STUCK_MOVE_SQ {
             self.last_pos = pos;
             self.stuck_since = None;
         } else if let Some(t) = self.stuck_since {
@@ -621,14 +772,90 @@ impl Route {
                 self.clear_path();
                 self.heading = Vec3::ZERO;
                 self.rng = self.rng.wrapping_add(0x1234_5678_9ABC_DEF1);
-                return self.explore(pos, goal, longjump, geo);
+                return self.explore(pos, goal, longjump, now, geo);
             }
         } else {
             self.stuck_since = Some(now);
         }
 
+        // A moved or appearing/vanishing goal invalidates the cached path.
+        let goal_changed = match (self.last_goal, goal) {
+            (Some(a), Some(b)) => a.distance_squared(b) > GOAL_CHANGE_DIST * GOAL_CHANGE_DIST,
+            (None, None) => false,
+            _ => true,
+        };
+        if goal_changed {
+            self.clear_path();
+        }
+        self.last_goal = goal;
+
+        // Orbit escape: while ignoring the local goal, roam freely so a
+        // fresh heading carries us out of the loop.
+        if now < self.ignore_goal_until {
+            return self.explore(pos, None, longjump, now, geo);
+        }
+        // Circling watch: actively moving but staying within ORBIT_RADIUS of
+        // the anchor for ORBIT_TIME seconds means we are going in circles.
+        if moved_sq > 0.25 {
+            if pos.distance_squared(self.anchor) >= ORBIT_RADIUS_SQ {
+                self.anchor = pos;
+                self.anchor_since = now;
+            } else if now - self.anchor_since >= ORBIT_TIME {
+                self.anchor_since = now;
+                self.clear_path();
+                self.heading = Vec3::ZERO;
+                self.trail.clear();
+                self.last_astar = None;
+                self.ignore_goal_until = now + ORBIT_ESCAPE_TIME;
+                return self.explore(pos, None, longjump, now, geo);
+            }
+        }
+
+        // Safe, clear goal within reach: walk straight at it instead of
+        // routing/explore overshooting around it.
+        if let Some(g) = goal {
+            let d = g - pos;
+            let flat = Vec3::new(d.x, d.y, 0.0);
+            let mid = pos + flat * 0.5;
+            if flat.length_squared() <= DIRECT_GOAL_DIST * DIRECT_GOAL_DIST
+                && geo.hull(pos, g, false).fraction >= 0.95
+                && !geo.hazardous(g)
+                && experience.danger(g) < 25.0
+                && experience.danger(mid) < 25.0
+            {
+                self.clear_path();
+                return g;
+            }
+        }
+
+        // Circling detection: approaching the current waypoint but never
+        // closing the last stretch counts as a stall even while moving.
+        if self.idx < self.path.len() {
+            let wp = self.path[self.idx];
+            let d = graph.nodes[wp as usize].pos.distance(pos);
+            if self.progress_best < 0.0 || self.progress_wp != wp {
+                self.progress_wp = wp;
+                self.progress_best = d;
+                self.progress_since = now;
+            } else if d < self.progress_best - 1.0 {
+                self.progress_best = d;
+                self.progress_since = now;
+            } else if now - self.progress_since >= WP_STALL_TIME {
+                self.clear_path();
+                // Free exploration state too, so the sidestep picks a fresh
+                // direction instead of re-entering the same orbit.
+                self.heading = Vec3::ZERO;
+                self.trail.clear();
+                self.last_astar = None;
+                self.progress_best = -1.0;
+                return self.explore(pos, goal, longjump, now, geo);
+            }
+        } else {
+            self.progress_best = -1.0;
+        }
+
         if graph.is_empty() {
-            return self.explore(pos, goal, longjump, geo);
+            return self.explore(pos, goal, longjump, now, geo);
         }
 
         if self.path.is_empty() {
@@ -639,35 +866,44 @@ impl Route {
                 .last_astar
                 .map_or(false, |t| now - t < ASTAR_MIN_INTERVAL)
             {
-                return self.explore(pos, goal, longjump, geo);
+                return self.explore(pos, goal, longjump, now, geo);
             }
             self.last_astar = Some(now);
             self.astar_calls += 1;
             let Some(start) = graph.nearest_node(pos) else {
-                return self.explore(pos, goal, longjump, geo);
+                return self.explore(pos, goal, longjump, now, geo);
             };
             let target = match goal {
                 Some(g) => match graph.nearest_node(g) {
                     Some(t) => t,
-                    None => return self.explore(pos, goal, longjump, geo),
+                    None => return self.explore(pos, goal, longjump, now, geo),
                 },
-                None => match graph.roaming_node(start, now) {
+                None => match self.roam_node(graph, start, pos, now, experience) {
                     Some(t) => t,
-                    None => return self.explore(pos, goal, longjump, geo),
+                    None => return self.explore(pos, goal, longjump, now, geo),
                 },
             };
             if start == target {
                 // One node only (likely the bot's own spot): nothing to route,
                 // explore instead of steering into the bot's own position.
                 self.clear_path();
-                return self.explore(pos, goal, longjump, geo);
+                return self.explore(pos, goal, longjump, now, geo);
             }
-            match graph.astar(start, target, longjump, now) {
+            match graph.astar_with(start, target, longjump, now, Some(experience)) {
                 Some(p) => {
                     self.path = p;
                     self.idx = 0;
+                    self.roam_skip = None;
                 }
-                None => return self.explore(pos, goal, longjump, geo),
+                None => {
+                    // A committed roam target we cannot reach must not be
+                    // re-picked every throttle window: drop and blacklist it.
+                    if goal.is_none() {
+                        self.roam_skip = Some(target);
+                        self.roam_target = None;
+                    }
+                    return self.explore(pos, goal, longjump, now, geo);
+                }
             }
         }
 
@@ -684,8 +920,14 @@ impl Route {
             self.clear_path();
             // Direct run at the goal when the route is done.
             return match goal {
-                Some(g) if geo.hull(pos, g, false).fraction >= 0.95 && !geo.hazardous(g) => g,
-                _ => self.explore(pos, goal, longjump, geo),
+                Some(g)
+                    if geo.hull(pos, g, false).fraction >= 0.95
+                        && !geo.hazardous(g)
+                        && experience.danger(g) < 25.0 =>
+                {
+                    g
+                }
+                _ => self.explore(pos, goal, longjump, now, geo),
             };
         }
         graph.nodes[self.path[self.idx] as usize].pos
@@ -695,18 +937,114 @@ impl Route {
 impl Graph {
     /// Least-recently-visited node other than `exclude`, skipping recently
     /// damaged spots; used for roaming when there is no goal.
+    #[cfg(test)]
     fn roaming_node(&self, exclude: u32, now: f32) -> Option<u32> {
+        self.pick_roam(exclude, now, Vec3::ZERO, Vec3::ZERO, None, None)
+    }
+
+    /// Frontier roam target: linked, stale (least-recently-visited first),
+    /// not damaged in this match or personally dangerous, optionally skipping
+    /// a known-unreachable node. With a direction, continuing forward is
+    /// preferred and turning back is heavily penalized, so roam commits to a
+    /// course instead of U-turning at every junction.
+    fn pick_roam(
+        &self,
+        exclude: u32,
+        now: f32,
+        from: Vec3,
+        dir: Vec3,
+        xp: Option<&crate::experience::Experience>,
+        skip: Option<u32>,
+    ) -> Option<u32> {
+        // Nodes touched by any edge; isolated spots (e.g. a stale (0,0,0)
+        // node left over from an old save) are unreachable and never roam
+        // targets.
+        let adj = self.adj.borrow();
+        let mut linked = vec![false; self.nodes.len()];
+        for (&a, list) in adj.iter() {
+            if (a as usize) < linked.len() {
+                linked[a as usize] = true;
+            }
+            for &b in list {
+                if (b as usize) < linked.len() {
+                    linked[b as usize] = true;
+                }
+            }
+        }
+        let dir_ok = dir.length_squared() > 0.5;
         let mut best: Option<(f32, u32)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
             let id = i as u32;
-            if id == exclude || self.danger_at(n.pos, now) > 25.0 {
+            let personal = xp.map_or(0.0, |x| x.danger(n.pos));
+            if id == exclude
+                || Some(id) == skip
+                || self.danger_at(n.pos, now) + personal > 25.0
+                || !linked[i]
+            {
                 continue;
             }
-            if best.map_or(true, |(t, _)| n.last_visit < t) {
-                best = Some((n.last_visit, id));
+            // Fresh only within this epoch: timestamps from a future map
+            // session must not count as fresh visits.
+            let age = now - n.last_visit;
+            if age.abs() < ROAM_FRESH_VISIT {
+                continue;
+            }
+            let mut s = -n.last_visit;
+            if dir_ok {
+                let u = n.pos - from;
+                let flat = Vec3::new(u.x, u.y, 0.0);
+                if flat.length_squared() > 1.0 {
+                    let d = flat.normalize().dot(dir);
+                    if d < -0.2 {
+                        s -= 1000.0;
+                    } else {
+                        s += 10.0 * d.max(0.0);
+                    }
+                }
+            }
+            if best.map_or(true, |(bs, _)| s > bs) {
+                best = Some((s, id));
             }
         }
         best.map(|(_, id)| id)
+    }
+}
+
+impl Route {
+    /// Committed roam target for `goal = None`: keep the previously chosen
+    /// node while it stays valid; otherwise pick a fresh frontier node that
+    /// continues the current heading. The steering throttle keeps this cheap.
+    fn roam_node(
+        &mut self,
+        graph: &Graph,
+        start: u32,
+        pos: Vec3,
+        now: f32,
+        xp: &crate::experience::Experience,
+    ) -> Option<u32> {
+        if let Some(t) = self.roam_target {
+            let n = &graph.nodes[t as usize];
+            let adj = graph.adj.borrow();
+            let linked = adj.get(&t).map_or(false, |l| !l.is_empty())
+                || adj.values().any(|l| l.contains(&t));
+            let visited_fresh = (now - n.last_visit).abs() < ROAM_FRESH_VISIT;
+            let reached = n.pos.distance_squared(pos) <= WAYPOINT_REACH_SQ;
+            let dangerous = graph.danger_at(n.pos, now) + xp.danger(n.pos) > 25.0;
+            if linked && !visited_fresh && !reached && !dangerous {
+                return Some(t);
+            }
+            self.roam_target = None;
+        }
+        let dir = if self.momentum.length_squared() > 0.5 {
+            self.momentum
+        } else if self.heading.length_squared() > 0.5 {
+            self.heading
+        } else {
+            Vec3::ZERO
+        };
+        let t = graph.pick_roam(start, now, pos, dir, Some(xp), self.roam_skip)?;
+        self.roam_target = Some(t);
+        Some(t)
     }
 }
 
@@ -931,45 +1269,59 @@ mod tests {
     #[test]
     fn steer_reacts_to_stuck_by_changing_target() {
         let mut g = Graph::default();
+        let goal = Vec3::X * 300.0;
+        walk(&mut g, 1, 0.0, &[Vec3::ZERO, Vec3::X * 150.0, goal], &Flat);
+        let mut r = Route::default();
+        assert!(g.edges.borrow().contains_key(&(0, 1)));
+        let mut now = 0.0;
+        r.steer(&g, Vec3::ZERO, Some(goal), false, now, &Flat);
+        now += STUCK_TIME + 0.1;
+        r.steer(&g, Vec3::ZERO, Some(goal), false, now, &Flat);
+        now += STUCK_TIME;
+        let after = r.steer(&g, Vec3::ZERO, Some(goal), false, now, &Flat);
+        assert!(after.is_finite());
+        // The stuck reaction removed the broken edge to the unreachable waypoint.
+        assert!(!g.edges.borrow().contains_key(&(0, 1)));
+    }
+
+    #[test]
+    fn steer_does_not_circle_back_on_fresh_trail() {
+        let mut g = Graph::default();
+        // Fresh trail: nodes observed just before roaming starts.
         walk(
             &mut g,
             1,
             0.0,
-            &[Vec3::ZERO, Vec3::new(150.0, 0.0, 0.0)],
+            &[
+                Vec3::ZERO,
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(200.0, 0.0, 0.0),
+            ],
             &Flat,
         );
         let mut r = Route::default();
+        let mut pos = Vec3::new(200.0, 0.0, 0.0);
         let mut now = 0.0;
-        r.steer(
-            &g,
-            Vec3::ZERO,
-            Some(Vec3::new(150.0, 0.0, 0.0)),
-            false,
-            now,
-            &Flat,
-        );
-        // Stand still long enough to trip stuck detection: no movement between calls.
-        now += STUCK_TIME + 0.1;
-        r.steer(
-            &g,
-            Vec3::ZERO,
-            Some(Vec3::new(150.0, 0.0, 0.0)),
-            false,
-            now,
-            &Flat,
-        );
-        now += STUCK_TIME;
-        let after = r.steer(
-            &g,
-            Vec3::ZERO,
-            Some(Vec3::new(150.0, 0.0, 0.0)),
-            false,
-            now,
-            &Flat,
-        );
-        assert!(after.is_finite());
-        // The stuck reaction removed the broken edge to the unreachable waypoint.
-        assert!(!g.edges.borrow().contains_key(&(0, 1)));
+        let mut prev_dir: Option<Vec3> = None;
+        for _ in 0..30 {
+            now += 0.25;
+            let target = r.steer(&g, pos, None, false, now, &Flat);
+            assert!(target.is_finite());
+            let dir = target - pos;
+            assert!(dir.length_squared() > 1.0, "steer keeps the bot moving");
+            let dn = dir.normalize();
+            if let Some(pd) = prev_dir {
+                assert!(
+                    dn.dot(pd) > -0.05,
+                    "turned back toward the fresh trail: dir {:?} after {:?}",
+                    dn,
+                    pd
+                );
+            }
+            prev_dir = Some(dn);
+            // Advance the bot along the commanded direction each tick.
+            pos += dn * 40.0;
+        }
     }
 
     #[test]
@@ -1118,6 +1470,288 @@ mod tests {
         assert!(p.x < 100.0, "does not try to push through the wall: {p}");
     }
 
+    /// Flat geometry that counts hull traces.
+    struct Probe(std::cell::Cell<usize>);
+    impl Geometry for Probe {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace {
+            self.0.set(self.0.get() + 1);
+            Flat.hull(from, to, duck)
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            Flat.hazardous(point)
+        }
+    }
+
+    /// Clear on even hull calls, walled to a tenth of the way on odd ones:
+    /// re-scoring every frame would flip-flop the chosen direction.
+    struct Alternating(std::cell::Cell<usize>);
+    impl Geometry for Alternating {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() % 2 == 0 {
+                Flat.hull(from, to, false)
+            } else {
+                Trace {
+                    fraction: 0.1,
+                    end: from + (to - from) * 0.1,
+                    normal: Vec3::X,
+                    start_solid: false,
+                    all_solid: false,
+                    hit: 1,
+                }
+            }
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            Flat.hazardous(point)
+        }
+    }
+
+    /// Solid disc (r = 20) at the origin and an outer wall at radius `r`
+    /// with a gap of half-width `gap_half` centered at angle `gap_at`.
+    struct Ring {
+        r: f32,
+        gap_at: f32,
+        gap_half: f32,
+    }
+
+    /// First crossing of the circle `radius` along the segment, if any.
+    fn circle_cross(from: Vec3, to: Vec3, radius: f32) -> Option<f32> {
+        let d = to - from;
+        let a = d.length_squared();
+        if a < 1e-6 {
+            return None;
+        }
+        let b = from.dot(d);
+        let c = from.length_squared() - radius * radius;
+        let disc = b * b - a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t = if c < 0.0 {
+            (-b + disc.sqrt()) / a
+        } else {
+            (-b - disc.sqrt()) / a
+        };
+        if (0.0..=1.0).contains(&t) {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    impl Geometry for Ring {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            let mut hit: Option<f32> = None;
+            if let Some(t) = circle_cross(from, to, self.r) {
+                let p = from + (to - from) * t;
+                let mut da = p.y.atan2(p.x) - self.gap_at;
+                if da > std::f32::consts::PI {
+                    da -= std::f32::consts::TAU;
+                }
+                if da < -std::f32::consts::PI {
+                    da += std::f32::consts::TAU;
+                }
+                if da.abs() > self.gap_half {
+                    hit = Some(t);
+                }
+            }
+            if let Some(t) = circle_cross(from, to, 20.0) {
+                if hit.map_or(true, |h| t < h) {
+                    hit = Some(t);
+                }
+            }
+            match hit {
+                Some(t) => Trace {
+                    fraction: t,
+                    end: from + (to - from) * t,
+                    normal: Vec3::X,
+                    start_solid: false,
+                    all_solid: false,
+                    hit: 1,
+                },
+                None => Flat.hull(from, to, false),
+            }
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            Flat.hazardous(point)
+        }
+    }
+
+    #[test]
+    fn explore_pin_stable_within_window_and_repicked_after() {
+        let g = Graph::default();
+        let geo = Probe(std::cell::Cell::new(0));
+        let mut r = Route::default();
+        let mut now = 0.0;
+        let w1 = r.steer(&g, Vec3::ZERO, None, false, now, &geo);
+        let after_first = geo.0.get();
+        assert!(after_first >= 1);
+        now += 0.1;
+        let w2 = r.steer(&g, Vec3::new(1.0, 0.0, 0.0), None, false, now, &geo);
+        assert_eq!(w2, w1, "pinned waypoint kept within the window");
+        assert_eq!(geo.0.get() - after_first, 1, "no re-scoring while pinned");
+        now += 0.6; // PIN_TIME expired
+        let w3 = r.steer(&g, Vec3::new(2.0, 0.0, 0.0), None, false, now, &geo);
+        assert_ne!(w3, w1, "fresh waypoint after the window");
+        assert!(w3.is_finite());
+    }
+
+    #[test]
+    fn explore_pin_resets_on_wall() {
+        let mut r = Route::default();
+        r.heading = Vec3::X;
+        let w1 = r.explore(Vec3::ZERO, None, false, 0.0, &Flat);
+        assert!((w1 - Vec3::new(256.0, 0.0, 0.0)).length() < 1.0);
+        let w2 = r.explore(Vec3::new(1.0, 0.0, 0.0), None, false, 0.1, &Flat);
+        assert_eq!(w2, w1, "pin kept while clear");
+        // A wall across the pinned segment: pin dropped, no leading through.
+        let w3 = r.explore(Vec3::new(1.0, 0.0, 0.0), None, false, 0.2, &Wall(100.0));
+        assert!(w3.x < 100.0, "does not lead through the wall: {w3}");
+        assert_ne!(w3, w1);
+    }
+
+    #[test]
+    fn explore_survives_alternating_geometry_without_flip_flop() {
+        let g = Graph::default();
+        let geo = Alternating(std::cell::Cell::new(0));
+        let mut r = Route::default();
+        let mut now = 0.0;
+        let mut pos = Vec3::ZERO;
+        let mut prev: Option<Vec3> = None;
+        for _ in 0..12 {
+            now += 0.1;
+            let wpt = r.steer(&g, pos, None, false, now, &geo);
+            assert!(wpt.is_finite());
+            let dir = (wpt - pos).normalize();
+            if let Some(pd) = prev {
+                assert!(dir.dot(pd) > 0.6, "flip-flopped: {dir} after {pd}");
+            }
+            prev = Some(dir);
+            pos += dir * 5.0;
+        }
+    }
+
+    #[test]
+    fn orbit_escape_leaves_artificial_circle() {
+        let geo = Ring {
+            r: 70.0,
+            gap_at: 0.0,
+            gap_half: 0.5,
+        };
+        let g = Graph::default();
+        let mut r = Route::default();
+        let mut now = 0.0;
+        let mut pos = Vec3::new(-65.0, 0.0, 0.0);
+        let mut orbit_fired = false;
+        let mut escaped = false;
+        for _ in 0..400 {
+            now += 0.1;
+            let wpt = r.steer(&g, pos, Some(Vec3::ZERO), false, now, &geo);
+            assert!(wpt.is_finite());
+            if r.ignore_goal_until > now {
+                // Escape window: actually walk toward the chosen waypoint,
+                // never through the wall.
+                orbit_fired = true;
+                let step = (wpt - pos).normalize() * 50.0 * 0.1;
+                pos = geo.hull(pos, pos + step, false).end;
+            } else {
+                // Goal-chasing phase: the center is walled off, so the bot
+                // orbits the ring (the reported bug).
+                let ang = 50.0 * 0.1 / pos.length();
+                let (s, c) = ang.sin_cos();
+                pos = Vec3::new(pos.x * c - pos.y * s, pos.x * s + pos.y * c, 0.0);
+            }
+            if pos.length() > 70.0 {
+                escaped = true;
+                break;
+            }
+        }
+        assert!(orbit_fired, "orbit detection fired inside the r=70 ring");
+        assert!(escaped, "escaped the ring through the gap");
+    }
+
+    #[test]
+    fn observe_100hz_connects_path_and_rejects_teleport() {
+        let mut g = Graph::default();
+        // 100 Hz observations at max ground speed (270 u/s): 2.7 units per
+        // frame, a node boundary every ~9 frames. One frame of walking must
+        // never read as teleport speed even across node centers.
+        let mut now = 0.0;
+        for i in 0..100 {
+            g.observe(1, Vec3::new(2.7 * i as f32, 0.0, 0.0), true, now, &Flat);
+            now += 0.01;
+        }
+        assert!(g.edge_count() > 0, "continuous walking forms edges");
+        let first = g.nearest_node(Vec3::ZERO).unwrap();
+        let last = g.nearest_node(Vec3::new(2.7 * 99.0, 0.0, 0.0)).unwrap();
+        assert_ne!(first, last);
+        assert!(
+            g.astar(first, last, false, now).is_some(),
+            "A* connects the walked path end to end"
+        );
+
+        // Death -> respawn jump: far beyond TELEPORT_SPEED, never an edge.
+        let mut g2 = Graph::default();
+        g2.observe(1, Vec3::ZERO, true, 0.0, &Flat);
+        g2.observe(1, Vec3::new(1200.0, 0.0, 0.0), true, 0.01, &Flat);
+        assert!(g2.edges.borrow().is_empty(), "teleport rejected");
+    }
+
+    #[test]
+    fn repeated_observations_do_not_duplicate_adj() {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)],
+            &Flat,
+        );
+        walk(
+            &mut g,
+            1,
+            5.0,
+            &[Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)],
+            &Flat,
+        );
+        let adj = g.adj.borrow();
+        assert_eq!(adj.get(&0).map(Vec::len), Some(1), "no adj duplicates");
+        assert_eq!(adj.get(&1).map(Vec::len), Some(1), "no adj duplicates");
+    }
+
+    #[test]
+    fn roaming_skips_isolated_and_future_stamped_nodes() {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0)],
+            &Flat,
+        );
+        walk(&mut g, 2, 1.0, &[Vec3::new(500.0, 500.0, 0.0)], &Flat);
+        let now = 20.0;
+        assert_eq!(
+            g.roaming_node(0, now),
+            Some(1),
+            "chooses the connected node, not the isolated one"
+        );
+        // A future last_visit (other map epoch) is not "fresh": selectable.
+        g.nodes[1].last_visit = now + 1000.0;
+        assert!(
+            g.roaming_node(0, now).is_some(),
+            "future stamps don't block roaming"
+        );
+    }
     #[test]
     fn explore_gives_long_runs_when_longjump_allowed() {
         let g = Graph::default();
@@ -1178,6 +1812,185 @@ mod tests {
             r.astar_calls <= 11,
             "A* recompute capped at 5/s, ran {} times in 2s",
             r.astar_calls
+        );
+    }
+
+    #[test]
+    fn personal_danger_redirects_one_profile_but_not_the_other() {
+        let mut g = Graph::default();
+        // Straight corridor (ids 0..=8, 160u hops) with the middle stretch
+        // (ids 3..=5) personally hurt, plus a southern detour arc (ids 9..=14)
+        // around it. Hazard memory spreads over ~128u cells, so the detour
+        // keeps >150u clearance from every hurt spot while every edge stays
+        // at walkable range (no longjump edges). The goal is placed past the
+        // corridor end so the direct-run shortcut cannot bypass routing.
+        let corr: Vec<Vec3> = (0..9)
+            .map(|i| Vec3::new(160.0 * i as f32, 0.0, 0.0))
+            .collect();
+        let det = [
+            Vec3::new(340.0, -160.0, 0.0),
+            Vec3::new(420.0, -280.0, 0.0),
+            Vec3::new(560.0, -320.0, 0.0),
+            Vec3::new(700.0, -320.0, 0.0),
+            Vec3::new(820.0, -280.0, 0.0),
+            Vec3::new(940.0, -160.0, 0.0),
+        ];
+        walk(&mut g, 1, 0.0, &corr, &Flat);
+        walk(&mut g, 2, 3.0, &[corr[2], det[0]], &Flat);
+        walk(&mut g, 2, 5.0, &[det[0], det[1]], &Flat);
+        walk(&mut g, 2, 7.0, &[det[1], det[2]], &Flat);
+        walk(&mut g, 2, 9.0, &[det[2], det[3]], &Flat);
+        walk(&mut g, 2, 11.0, &[det[3], det[4]], &Flat);
+        walk(&mut g, 2, 13.0, &[det[4], det[5]], &Flat);
+        walk(&mut g, 2, 15.0, &[det[5], corr[6]], &Flat);
+        let mut scared = crate::experience::Experience::default();
+        for m in &corr[3..=5] {
+            scared.hurt(*m, 100.0);
+            scared.hurt(*m, 100.0);
+        }
+        let calm = crate::experience::Experience::default();
+        let mut rs = Route::default();
+        let mut rc = Route::default();
+        let now = 20.0;
+        rs.steer_with_experience(
+            &g,
+            corr[0],
+            Some(Vec3::new(1400.0, 0.0, 0.0)),
+            false,
+            now,
+            &Flat,
+            &scared,
+        );
+        rc.steer_with_experience(
+            &g,
+            corr[0],
+            Some(Vec3::new(1400.0, 0.0, 0.0)),
+            false,
+            now,
+            &Flat,
+            &calm,
+        );
+        assert!(
+            rs.path.contains(&9) && !rs.path.contains(&4),
+            "scared profile detours around the personally hurt corridor"
+        );
+        assert!(
+            rc.path.contains(&4),
+            "calm profile keeps the direct corridor"
+        );
+    }
+
+    #[test]
+    fn roam_avoids_personally_dangerous_node_and_turns_forward() {
+        let mut g = Graph::default();
+        // West-east corridor learned long ago; a clean branch north. The
+        // hurt spot sits on the east node itself: hazard memory spreads over
+        // ~128u cells, so the east node filters out as dangerous while the
+        // north branch (212u away) stays below the danger threshold.
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[
+                Vec3::new(-160.0, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::new(160.0, 0.0, 0.0),
+            ],
+            &Flat,
+        );
+        walk(
+            &mut g,
+            2,
+            1.0,
+            &[Vec3::ZERO, Vec3::new(0.0, 140.0, 0.0)],
+            &Flat,
+        );
+        let now = 300.0; // all visits stale
+        let mut xp = crate::experience::Experience::default();
+        xp.hurt(Vec3::new(160.0, 0.0, 0.0), 100.0);
+        let mut r = Route::default();
+        r.momentum = Vec3::X; // approaching the junction heading east
+        let wp = r.steer_with_experience(&g, Vec3::ZERO, None, false, now, &Flat, &xp);
+        assert_eq!(
+            r.roam_target,
+            Some(3),
+            "frontier north branch chosen over the hurt east node and the stale west one"
+        );
+        assert!(wp.y > 0.0, "waypoint leads to the north branch");
+    }
+
+    #[test]
+    fn roam_continues_forward_at_fork_instead_of_u_turn() {
+        let mut g = Graph::default();
+        // Junction at x=200: backward branch northwest, forward branch east.
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(200.0, 0.0, 0.0),
+            ],
+            &Flat,
+        );
+        walk(
+            &mut g,
+            2,
+            1.0,
+            &[Vec3::new(200.0, 0.0, 0.0), Vec3::new(100.0, 50.0, 0.0)],
+            &Flat,
+        );
+        walk(
+            &mut g,
+            2,
+            2.0,
+            &[Vec3::new(200.0, 0.0, 0.0), Vec3::new(300.0, 0.0, 0.0)],
+            &Flat,
+        );
+        let now = 300.0;
+        let mut r = Route::default();
+        r.momentum = Vec3::X;
+        let wp = r.steer_with_experience(
+            &g,
+            Vec3::new(200.0, 0.0, 0.0),
+            None,
+            false,
+            now,
+            &Flat,
+            &crate::experience::Experience::default(),
+        );
+        assert_eq!(
+            r.roam_target,
+            Some(4),
+            "fork taken forward, not back along the visited branch"
+        );
+        assert!(wp.x > 200.0);
+        // The committed target holds on the next (throttled) frame.
+        let wp2 = r.steer_with_experience(
+            &g,
+            Vec3::new(200.0, 0.0, 0.0),
+            None,
+            false,
+            now + 0.1,
+            &Flat,
+            &crate::experience::Experience::default(),
+        );
+        assert_eq!(wp2, Vec3::new(300.0, 0.0, 0.0), "no flip-flop at the fork");
+    }
+
+    #[test]
+    fn unknown_territory_explores_stably() {
+        let g = Graph::default();
+        let mut xp = crate::experience::Experience::default();
+        xp.hurt(Vec3::new(1000.0, 0.0, 0.0), 100.0);
+        let mut r = Route::default();
+        let w1 = r.steer_with_experience(&g, Vec3::ZERO, None, false, 0.0, &Flat, &xp);
+        let w2 = r.steer_with_experience(&g, Vec3::ZERO, None, false, 0.1, &Flat, &xp);
+        assert!(w1.is_finite(), "explore still moves in unknown territory");
+        assert!(
+            w1.distance(w2) < 1.0,
+            "explore keeps its waypoint while the way is clear"
         );
     }
 }

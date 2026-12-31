@@ -17,6 +17,9 @@ const SOUND_QUEUE_TIME: f32 = 10.0;
 const HOTSPOT_CELL: f32 = 128.0;
 /// Sightings needed before a cell counts as a habit hotspot.
 const HOTSPOT_MIN: u32 = 3;
+/// Once pursued, a hotspot stays the search answer at most this long —
+/// unreachable cell centers must not be chased forever.
+const HOTSPOT_PURSUIT: f32 = 8.0;
 
 /// forward direction from a yaw (GoldSrc: yaw 0 faces +x).
 fn forward(yaw: f32) -> Vec3 {
@@ -50,13 +53,20 @@ struct EnemyMem {
     last_seen: f32,
 }
 
-/// Vision + hearing state for one bot.
+#[derive(Clone, Copy, Default)]
+struct Hotspot {
+    count: u32,
+    /// Time until which this cell is the pursued search target; unset until
+    /// search() first selects it.
+    pursued_until: Option<f32>,
+}
+
 #[derive(Default)]
 pub struct Perception {
     enemies: HashMap<i32, EnemyMem>,
     sounds: Vec<(Vec3, f32)>,
     /// Sightings per grid cell: enemies keep revisiting some spots.
-    hotspots: HashMap<(i32, i32, i32), u32>,
+    hotspots: HashMap<(i32, i32, i32), Hotspot>,
 }
 
 impl Perception {
@@ -111,7 +121,7 @@ impl Perception {
                     last_seen: now,
                 },
             );
-            *self.hotspots.entry(cell(p.pos)).or_insert(0) += 1;
+            self.hotspots.entry(cell(p.pos)).or_default().count += 1;
         }
         // Drop stale memories.
         self.enemies.retain(|_, m| now - m.last_seen <= MEMORY_TIME);
@@ -148,11 +158,27 @@ impl Perception {
         {
             return Some(pos);
         }
+        // Habit hotspot, but only while its finite pursuit window is open:
+        // picking an unreachable cell center must end, not loop forever.
+        // Closed windows are dropped so fresh sightings (HOTSPOT_MIN again)
+        // can re-open the cell later.
         self.hotspots
+            .retain(|_, h| !h.pursued_until.map_or(false, |t| t <= now));
+        let pick = self
+            .hotspots
             .iter()
-            .filter(|(_, c)| **c >= HOTSPOT_MIN)
-            .max_by_key(|(_, c)| **c)
-            .map(|(c, _)| cell_center(*c))
+            .filter(|(_, h)| h.count >= HOTSPOT_MIN && h.pursued_until.map_or(true, |t| t > now))
+            .max_by_key(|(_, h)| h.count)
+            .map(|(c, _)| *c);
+        pick.map(|c| {
+            // One search budget for the entire trail, not another chase per cell.
+            if self.hotspots[&c].pursued_until.is_none() {
+                for h in self.hotspots.values_mut() {
+                    h.pursued_until.get_or_insert(now + HOTSPOT_PURSUIT);
+                }
+            }
+            cell_center(c)
+        })
     }
 
     /// Forget everything about one player slot (e.g. after its death).
@@ -353,6 +379,23 @@ mod tests {
             p.search(11.0),
             Some(cell_center(cell(Vec3::new(300.0, 0.0, 0.0))))
         );
+    }
+
+    #[test]
+    fn hotspot_pursuit_expires_and_never_returns_forever() {
+        let mut p = Perception::default();
+        let e = enemy(Vec3::new(300.0, 0.0, 0.0), 0.0, 0);
+        for t in [0.0, 1.0, 2.0] {
+            p.see(&me(), &[e], &profile(5), t, &StubGeo::default());
+        }
+        // Selected now: the pursuit window opens on first pick.
+        assert!(p.search(11.0).is_some());
+        // Still pursued inside the window.
+        assert!(p.search(11.0 + HOTSPOT_PURSUIT / 2.0).is_some());
+        // Past the deadline the cell center is dropped for good: it must not
+        // come back without fresh sightings, even though the count is intact.
+        assert_eq!(p.search(11.0 + HOTSPOT_PURSUIT + 0.1), None);
+        assert_eq!(p.search(11.0 + HOTSPOT_PURSUIT + 2.0), None);
     }
 
     #[test]

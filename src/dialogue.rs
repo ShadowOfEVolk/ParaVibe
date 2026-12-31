@@ -476,15 +476,20 @@ impl Chat {
             }
         }
         let Some((sp, answer)) = pick else { return };
-        let rate = self.profiles[sp.profile].chat as u64;
-        let roll_max = if depth > 0 {
-            12
+        // Denominators are 10x the original PB_Chat values so utterances stay
+        // 10x rarer across keywords, mentions, chains and addressed replies.
+        // Explicitly addressed lines (full-name mention) are a flat 1-in-10
+        // for ANY profile, at any depth; other paths keep profile-relative odds.
+        let (roll_max, threshold) = if best >= 2 {
+            (100, 10)
+        } else if depth > 0 {
+            (120, self.profiles[sp.profile].chat as u64)
         } else if best > 0 {
-            10
+            (100, self.profiles[sp.profile].chat as u64)
         } else {
-            20
+            (200, self.profiles[sp.profile].chat as u64)
         };
-        if best < 2 && self.range(1, roll_max) > rate {
+        if self.range(1, roll_max) > threshold {
             return;
         }
         self.suggest(
@@ -503,7 +508,8 @@ impl Chat {
             return;
         }
         let rate = self.profiles[bot.profile].chat as u64;
-        let roll_max = if event == Event::Join { 12 } else { 30 };
+        // 10x the original PB_Chat denominators; see respond().
+        let roll_max = if event == Event::Join { 120 } else { 300 };
         if self.range(1, roll_max) > rate {
             return;
         }
@@ -647,14 +653,29 @@ plan signed by TestA
         Speaker { slot, profile: idx }
     }
 
-    // Smallest xorshift64* state whose first event roll passes a rate gate.
-    fn gate_seed(span: u64, max: u64) -> u64 {
+    // Smallest xorshift64* state whose `skip`-th subsequent roll passes the
+    // rate gate: draw `skip` candidate-pick rolls happen before the gate roll.
+    fn gate_seed(skip: u64, span: u64, max: u64) -> u64 {
+        let roll = |s: u64| -> u64 { 1 + ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % span) };
         for s in 1u64.. {
             let mut x = s;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            if 1 + ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % span) <= max {
+            let mut ok = true;
+            // range() advances the state before computing each roll; mirror it.
+            let step = |x: &mut u64| {
+                *x ^= *x << 13;
+                *x ^= *x >> 7;
+                *x ^= *x << 17;
+            };
+            for _ in 0..skip {
+                // Candidate-pick rolls always draw range(1, 1); value unused.
+                step(&mut x);
+                let _ = roll(x);
+            }
+            step(&mut x);
+            if roll(x) > max {
+                ok = false;
+            }
+            if ok {
                 return s;
             }
         }
@@ -666,6 +687,7 @@ plan signed by TestA
         let (dir, profiles) = setup(&["TestA"]);
         let mut chat = load(&dir, &profiles);
         let a = speaker(1, 0);
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(10.0, "Bob", "hi TESTA", &[a]);
         // 9 chars -> delay 1.675 s; before that nothing is delivered.
         assert_eq!(chat.tick(10.5, &[a]), None);
@@ -680,6 +702,7 @@ plan signed by TestA
         let (dir, profiles) = setup(&["TestA"]);
         let mut chat = load(&dir, &profiles);
         let a = speaker(1, 0);
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(0.0, "Bob", "blabla TestA", &[a]);
         let (_, text) = chat.tick(10.0, &[a]).expect("delivered");
         assert_eq!(text, "no clue about Bob");
@@ -693,6 +716,7 @@ plan signed by TestA
         let a = speaker(1, 0);
         let b = speaker(2, 1);
         // B matches the "HI" key, A is addressed by name: A must win.
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(0.0, "Bob", "hi TestA", &[a, b]);
         let (sp, _) = chat.tick(10.0, &[a, b]).expect("delivered");
         assert_eq!(sp, a);
@@ -706,16 +730,20 @@ plan signed by TestA
         let a = speaker(1, 0);
         let b = speaker(2, 1);
         // "hey TestB" is triggered by the CHAIN key; every later hop is
-        // driven by the name mention inside the previous line, so no rate
-        // gate applies and the run stays deterministic.
+        // driven by the name mention inside the previous line. Each respond
+        // pass re-seeds so its rate-gate roll is deterministic.
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(0.0, "Bob", "chain TestA", &[a, b]);
+        chat.rng = gate_seed(1, 100, 10);
         let (sp1, t1) = chat.tick(10.0, &[a, b]).expect("first");
         assert_eq!((sp1, t1.as_str()), (a, "hey TestB"));
         // B heard "hey TestB": addressed by name, answers the unknown block.
+        chat.rng = gate_seed(1, 100, 10);
         let (sp2, t2) = chat.tick(20.0, &[a, b]).expect("second");
         assert_eq!(sp2, b);
         assert_eq!(t2, "no clue about TestA");
         // A hears B's line: depth 2 is still allowed, one more hop.
+        chat.rng = gate_seed(1, 100, 10);
         let (sp3, t3) = chat.tick(30.0, &[a, b]).expect("third");
         assert_eq!(sp3, a);
         assert_eq!(t3, "no clue about TestB");
@@ -770,6 +798,56 @@ plan signed by TestA
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // After one candidate draw these yield 4 and 25 respectively out of 100.
+    const ADDR_PASS_SEED: u64 = 9;
+    const ADDR_FAIL_SEED: u64 = 1;
+    const RATE10_ONLY_SEED: u64 = 9;
+
+    #[test]
+    fn addressed_gate_is_flat_for_any_profile() {
+        for chat in [1u8, 10] {
+            let (dir, mut profiles) = setup(&["TestA"]);
+            profiles[0].chat = chat;
+            let mut chat_c = load(&dir, &profiles);
+            let a = speaker(1, 0);
+            // Gate roll 4 <= 10: delivered regardless of profile chattiness.
+            chat_c.rng = ADDR_PASS_SEED;
+            chat_c.hear(0.0, "Bob", "hey TestA", &[a]);
+            assert!(
+                chat_c.tick(10.0, &[a]).is_some(),
+                "addressed line must fire for chat={chat}"
+            );
+            // Gate roll 25 > 10: never delivered, even at chat=10.
+            chat_c.rng = ADDR_FAIL_SEED;
+            chat_c.hear(20.0, "Bob", "hey TestA", &[a]);
+            assert_eq!(
+                chat_c.tick(30.0, &[a]),
+                None,
+                "gate must block at chat={chat}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn keyword_gate_keeps_profile_odds() {
+        // "hi" matches the HI key without naming anyone: rank 1, so the
+        // profile-relative gate (rate out of 100) decides.
+        let (dir, mut profiles) = setup(&["TestA"]);
+        let a = speaker(1, 0);
+        profiles[0].chat = 10;
+        let mut chatty = load(&dir, &profiles);
+        chatty.rng = RATE10_ONLY_SEED;
+        chatty.hear(0.0, "Bob", "hi", &[a]);
+        assert!(chatty.tick(10.0, &[a]).is_some(), "chat=10 passes roll 4");
+        profiles[0].chat = 1;
+        let mut quiet = load(&dir, &profiles);
+        quiet.rng = RATE10_ONLY_SEED;
+        quiet.hear(0.0, "Bob", "hi", &[a]);
+        assert_eq!(quiet.tick(20.0, &[a]), None, "chat=1 fails roll 4");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn personal_dictionary_is_strict() {
         let dir = std::env::temp_dir().join(format!("paravibe-chat-strict-{}", std::process::id()));
@@ -813,6 +891,7 @@ plan signed by TestA
         let (dir, profiles) = setup(&["TestA"]);
         let mut chat = load(&dir, &profiles);
         let a = speaker(1, 0);
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(0.0, "Bob", "speed TestA", &[a]);
         let (_, text) = chat.tick(10.0, &[a]).expect("delivered");
         assert_eq!(text, "speed 100%");
@@ -825,12 +904,12 @@ plan signed by TestA
         let mut chat = load(&dir, &profiles);
         let a = speaker(1, 0);
         // Force the random rate gate open before each event.
-        chat.rng = gate_seed(30, 10);
+        chat.rng = gate_seed(0, 300, 10);
         chat.event(0.0, a, Event::Kill, "TestB", "weapon_deagle");
         let (_, text) = chat.tick(10.0, &[a]).expect("model kill line");
         assert_eq!(text, "TestB down, 100% by my hand");
         // A non-persona victim falls back to the generic kill block.
-        chat.rng = gate_seed(30, 10);
+        chat.rng = gate_seed(0, 300, 10);
         chat.event(20.0, a, Event::Kill, "Bob", "weapon_deagle");
         let (_, text) = chat.tick(30.0, &[a]).expect("generic kill line");
         assert_eq!(text, "Bob dies by deagle");
@@ -843,8 +922,10 @@ plan signed by TestA
         let mut chat = load(&dir, &profiles);
         let a = speaker(1, 0);
         let b = speaker(2, 1);
+        chat.rng = gate_seed(1, 100, 10);
         chat.hear(0.0, "Bob", "plan TestA", &[a, b]);
         // A replies through the generic PLAN block (higher rank than B's key match).
+        chat.rng = gate_seed(1, 100, 10);
         let (sp1, t1) = chat.tick(10.0, &[a, b]).expect("first");
         assert_eq!((sp1, t1.as_str()), (a, "plan ok, TestB check it"));
         // B hears it from TestA: the model-specific reply beats the generic one.
@@ -879,7 +960,7 @@ plan signed by TestA
             .unwrap();
         let mut chat = Chat::load(Path::new("config/personalities"), &cfg.profiles).unwrap();
         let gpt = speaker(1, gpt);
-        chat.rng = gate_seed(30, 10);
+        chat.rng = gate_seed(0, 300, 10);
         chat.event(0.0, gpt, Event::Kill, "Grok 4.1", "weapon_ak47");
         let (_, text) = chat.tick(10.0, &[gpt]).expect("model kill line");
         assert!(

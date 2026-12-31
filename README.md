@@ -78,10 +78,17 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | [Perception](src/perception.rs) | Field of view and sight traces gate visual contact. Sounds, last sightings and frequently visited places guide a search after contact breaks. |
 | [Decisions](src/strategy.rs) | A bot weighs fighting, retreating, investigating and finding equipment. Short commitments keep it from reversing direction every frame. |
 | [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. Bots explore when a route is missing and rotate away from overused positions. |
-| Resource control | Seek batteries and chargers up to 100 armor, recover health, find the Long Jump module, track weapon and ammo pickups and their expected return. |
+| [Resource control](src/supplies.rs) | Weigh stock weapons, compatible ammunition, health, armor and Long Jump against what the bot already carries. An observed pickup starts an estimated return timer, not a guarantee that the item will be there. |
+| [Personal experience](src/experience.rs) | Remember firing positions that produced kills, sight lines onto busy routes and places where the bot took damage. A quiet lookout loses value, so the bot moves on. |
 | [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
 | [Combat](src/combat.rs) | Reaction time, bounded turning speed, range and ammo affect firing and weapon selection. Projectile aim accounts for travel time. |
 | [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. The game DLL decides whether a shot actually penetrates. |
+
+### Why a bot goes there
+
+The route graph answers *how to get there*. Each character separately learns *where it pays to go* on each map. A busy approach to the Tau Cannon can be worth watching even if the bot already has one. A kill rewards the shooter's position, not the victim's. A bot can keep its distance from a dangerous corridor without every other character inheriting that preference.
+
+These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit. A bot holding a position scans for movement and leaves if the area stays empty. The server needs write access to save what the bots learn between sessions.
 
 ## Server console
 
@@ -91,8 +98,8 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | `pb_list` | List connected bots and their scores |
 | `pb_add` · `pb_kick` | Manage bots within the solo policy |
 | `pb_reload` · `pb_reloadchat` | Reload configuration or just the dictionaries |
-| `pb_nav_stats` · `pb_nav_save` | Inspect or persist learned routes |
-| `pb_debug` | Toggle diagnostic output |
+| `pb_nav_stats` · `pb_nav_save` | Inspect or save learned routes and personal experience |
+| `pb_debug` | Toggle bot diagnostics including current intent, position and jump count |
 
 ## Development
 

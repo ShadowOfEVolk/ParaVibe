@@ -10,6 +10,8 @@ use crate::brain::Brain;
 use crate::config::Config;
 use crate::dialogue::{Chat, Event, Speaker};
 use crate::engine;
+use crate::experience::Experience;
+use crate::movement::IN_JUMP;
 use crate::navigation::Graph;
 use crate::world::{Action, Item, Player, Profile};
 use glam::Vec3;
@@ -32,6 +34,13 @@ const MAX_DT: f32 = 0.5;
 const HUMANS_FOR_BOTS: usize = 1;
 /// HLDM `IN_ATTACK` button bit.
 const IN_ATTACK: u16 = 1 << 0;
+/// Seconds between experience dirty checkpoints (never per tick).
+const EXP_SAVE_INTERVAL: f32 = 30.0;
+
+/// Jump command = rising edge of the jump button while grounded.
+fn jump_rising(grounded: bool, prev: u16, next: u16) -> bool {
+    grounded && (prev & IN_JUMP) == 0 && (next & IN_JUMP) != 0
+}
 
 const LOG_PREFIX: &str = "[paravibe] ";
 
@@ -45,10 +54,19 @@ struct Bot {
     respawn_at: Option<f32>,
     /// Last drive output (forward, side, buttons) for the debug dump.
     last_action: (f32, f32, u16),
+    /// Cumulative jump button rising edges while grounded, since joining.
+    jumps: u32,
     /// Health at the previous tick, to detect damage taken.
     last_health: f32,
     kills: u32,
     deaths: u32,
+    /// `false` after a failed experience read: the file is never written
+    /// until a successful load proves we are not clobbering good data.
+    exp_ok: bool,
+    /// New experience was fed since the last checkpoint save.
+    exp_dirty: bool,
+    /// Experience length at the last save; a changed length marks dirty too.
+    exp_saved_len: usize,
 }
 
 impl Bot {
@@ -94,6 +112,8 @@ enum Ev {
 }
 
 struct Server {
+    /// Next `now` at which dirty experience files are checkpointed.
+    next_exp_save: f32,
     config: Config,
     config_dir: PathBuf,
     /// `None` if personalities failed to load; chat is then disabled.
@@ -219,10 +239,15 @@ impl Server {
             brain: Brain::default(),
             respawn_at: None,
             last_action: (0.0, 0.0, 0),
+            jumps: 0,
             last_health: 100.0,
             kills: 0,
             deaths: 0,
+            exp_ok: false,
+            exp_dirty: false,
+            exp_saved_len: 0,
         });
+        self.load_bot_experience(slot);
         let name = engine::name(slot);
         self.log(&format!("bot added: {name} (slot {slot})"));
         if self.chat_enabled() {
@@ -247,6 +272,8 @@ impl Server {
         let Some(pos) = self.bots.iter().position(|b| b.slot == slot) else {
             return;
         };
+        // Removal persists what the bot learned before its state is dropped.
+        self.save_bot_experience(slot, true);
         let mut bot = self.bots.remove(pos);
         engine::kick(bot.userid);
         bot.brain.forget(slot);
@@ -314,6 +341,91 @@ impl Server {
         nav_path(&self.config_dir, map)
     }
 
+    /// Per-profile, per-map experience file next to the nav graphs.
+    fn exp_file(&self, profile: &str, map: &str) -> PathBuf {
+        exp_path(&self.config_dir, profile, map)
+    }
+
+    /// Read one bot's experience from disk into its brain. A missing file is
+    /// a fresh start; an unreadable one keeps the default and marks the bot
+    /// read-only, so a later save can never overwrite the good file we
+    /// failed to parse.
+    fn load_bot_experience(&mut self, slot: i32) {
+        let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        let profile = self.config.profiles[self.bots[i].profile].name.clone();
+        let path = self.exp_file(&profile, &self.map);
+        match Experience::load(&path) {
+            Ok(exp) => {
+                let len = exp.len();
+                let b = &mut self.bots[i];
+                *b.brain.experience_mut() = exp;
+                b.exp_ok = true;
+                b.exp_dirty = false;
+                b.exp_saved_len = len;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let b = &mut self.bots[i];
+                b.exp_ok = true;
+                b.exp_dirty = false;
+                b.exp_saved_len = 0;
+            }
+            Err(e) => {
+                self.bots[i].exp_ok = false;
+                self.log(&format!(
+                    "experience load failed ({}): {e}; keeping defaults",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Persist one bot's experience when it changed (or always, when the bot
+    /// is about to be removed). Bots whose file failed to load are never
+    /// written.
+    fn save_bot_experience(&mut self, slot: i32, force: bool) {
+        let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        if !self.bots[i].exp_ok {
+            return;
+        }
+        let b = &self.bots[i];
+        let len = b.brain.experience().len();
+        // Checkpoint never writes an empty experience: there is no previous
+        // data to update, and an empty file would just overwrite nothing
+        // with nothing every 30 s.
+        if !force && (len == 0 || (len == b.exp_saved_len && !b.exp_dirty)) {
+            return;
+        }
+        let path = self.exp_file(&self.config.profiles[b.profile].name, &self.map);
+        // Clean install: the exp directory may not exist yet.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match b.brain.experience().save(&path) {
+            Ok(()) => {
+                let b = &mut self.bots[i];
+                b.exp_dirty = false;
+                b.exp_saved_len = b.brain.experience().len();
+            }
+            Err(e) => self.log(&format!("experience save failed ({}): {e}", path.display())),
+        }
+    }
+
+    /// Checkpoint every bot whose experience changed since the last one.
+    fn checkpoint_experience(&mut self, now: f32) {
+        if now < self.next_exp_save {
+            return;
+        }
+        self.next_exp_save = now + EXP_SAVE_INTERVAL;
+        let slots: Vec<i32> = self.bots.iter().map(|b| b.slot).collect();
+        for slot in slots {
+            self.save_bot_experience(slot, false);
+        }
+    }
+
     fn save_nav_to(&self, path: &Path) -> std::io::Result<()> {
         // First save on a fresh install: the nav directory may not exist yet.
         if let Some(dir) = path.parent() {
@@ -345,6 +457,7 @@ impl Server {
 
     fn on_disconnect(&mut self, slot: i32) {
         if let Some(pos) = self.bots.iter().position(|b| b.slot == slot) {
+            self.save_bot_experience(slot, true);
             let mut bot = self.bots.remove(pos);
             bot.brain.forget(slot);
             self.forget_in_all_brains(slot);
@@ -379,14 +492,37 @@ impl Server {
         let suicide = killer == victim;
         let victim_is_bot = self.bot_mut(victim).is_some();
         let killer_is_bot = self.owned(killer);
+        // Feed positions before any mutable borrow: the kill credits the
+        // SHOOTER's own vantage point (a suicide never counts), and the
+        // bot's own death is a hurt like any damage taken.
+        let kill_pos = if killer_is_bot && !suicide {
+            self.player_pos(killer)
+        } else {
+            None
+        };
+        let victim_pos = if victim_is_bot {
+            self.player_pos(victim)
+        } else {
+            None
+        };
         if let Some(vb) = self.bot_mut(victim) {
             vb.respawn_at = Some(now + RESPAWN_DELAY);
             vb.deaths += 1;
+            if let Some(pos) = victim_pos {
+                vb.brain.experience_mut().hurt(pos, vb.last_health);
+                vb.exp_dirty = true;
+            }
+            // Per-life decisions reset here; experience survives the death.
+            vb.brain.reset_life();
         }
         if let Some(kb) = self.bot_mut(killer) {
             kb.brain.confirm_hit(now);
             if killer_is_bot && !suicide {
                 kb.kills += 1;
+                if let Some(pos) = kill_pos {
+                    kb.brain.experience_mut().kill(pos);
+                    kb.exp_dirty = true;
+                }
             }
         }
         // The victim stops being a valid target everywhere, and the spot
@@ -532,6 +668,11 @@ impl Server {
                     Ok(config) => {
                         match Chat::load(&self.config_dir.join("personalities"), &config.profiles) {
                             Ok(chat) => {
+                                // Profile indices point into the old table:
+                                // drop bots (and save their experience under
+                                // the old profile names) BEFORE the new table
+                                // lands, or saves would use stale indices.
+                                self.clear_bots();
                                 self.config = config;
                                 self.chat = Some(chat);
                                 self.rng = if self.config.seed == 0 {
@@ -539,10 +680,6 @@ impl Server {
                                 } else {
                                     self.config.seed
                                 };
-                                // Profile indices point into the old table;
-                                // drop bots rather than mix brains with a
-                                // new roster.
-                                self.clear_bots();
                                 self.log("config reloaded, bots rejoining");
                             }
                             Err(e) => self.log(&format!("config reload failed, keeping old: {e}")),
@@ -573,9 +710,26 @@ impl Server {
                     Ok(()) => self.log(&format!("nav graph saved to {}", path.display())),
                     Err(e) => self.log(&format!("nav save failed: {e}")),
                 }
+                // Manual flush also persists every bot's experience,
+                // regardless of whether the nav save succeeded.
+                let slots: Vec<i32> = self.bots.iter().map(|b| b.slot).collect();
+                for slot in slots {
+                    self.save_bot_experience(slot, true);
+                }
             }
             "pb_nav_stats" => {
-                self.log(&format!("nav graph: {} nodes", self.graph.len()));
+                self.log(&format!(
+                    "nav graph: {} nodes, {} edges",
+                    self.graph.len(),
+                    self.graph.edge_count()
+                ));
+                let (entries, loaded) = self.bots.iter().fold((0usize, 0usize), |(e, l), b| {
+                    (e + b.brain.experience().len(), l + b.exp_ok as usize)
+                });
+                self.log(&format!(
+                    "experience: {entries} entries, {loaded}/{} bots loaded",
+                    self.bots.len()
+                ));
             }
             "pb_stats" => {
                 let (k, d) = self
@@ -613,25 +767,27 @@ impl Server {
                 .map_or("alive".into(), |t| format!("respawn {t:.2}"));
             // Drive parameters plus live physics: shows why a bot is stuck
             // (buttons pressed, no speed, wrong ground/water/ladder state).
-            let (vel, flags, max_speed): (f32, std::borrow::Cow<'_, str>, f32) = players
-                .iter()
-                .find(|p| p.slot == b.slot)
-                .map_or((0.0, "----".into(), 0.0), |p| {
-                    (
-                        p.velocity.length(),
-                        format!(
-                            "{}{}{}{}",
-                            if p.grounded { 'g' } else { '-' },
-                            if p.ducked { 'd' } else { '-' },
-                            if p.ladder { 'l' } else { '-' },
-                            if p.water > 0 { 'w' } else { '-' }
+            let (vel, flags, max_speed, pos): (f32, std::borrow::Cow<'_, str>, f32, [f32; 3]) =
+                players.iter().find(|p| p.slot == b.slot).map_or(
+                    (0.0, "----".into(), 0.0, [0.0; 3]),
+                    |p| {
+                        (
+                            p.velocity.length(),
+                            format!(
+                                "{}{}{}{}",
+                                if p.grounded { 'g' } else { '-' },
+                                if p.ducked { 'd' } else { '-' },
+                                if p.ladder { 'l' } else { '-' },
+                                if p.water > 0 { 'w' } else { '-' }
+                            )
+                            .into(),
+                            p.max_speed,
+                            [p.pos.x, p.pos.y, p.pos.z],
                         )
-                        .into(),
-                        p.max_speed,
-                    )
-                });
+                    },
+                );
             self.log(&format!(
-                "  slot {} {} profile {} k:{} d:{} fwd {:.2} side {:.2} btn {:#06x} vel {vel:.0} flags {flags} max_speed {max_speed:.0}",
+                "  slot {} {} profile {} k:{} d:{} fwd {:.2} side {:.2} btn {:#06x} vel {vel:.0} flags {flags} max_speed {max_speed:.0} jumps {} pos ({:.0},{:.0},{:.0}) exp {} intent {:?}",
                 b.slot,
                 respawn,
                 self.config.profiles[b.profile].name,
@@ -640,6 +796,12 @@ impl Server {
                 b.last_action.0,
                 b.last_action.1,
                 b.last_action.2,
+                b.jumps,
+                pos[0],
+                pos[1],
+                pos[2],
+                b.brain.experience().len(),
+                b.brain.intent(),
             ));
         }
     }
@@ -675,7 +837,46 @@ fn config_dir() -> PathBuf {
 /// Per-map nav file: `<map>.graph` under `nav/`, with every character that
 /// could escape the directory (separators, dots) folded to `_`.
 fn nav_path(config_dir: &Path, map: &str) -> PathBuf {
-    let safe: String = map
+    let name = sanitize_component(map, "map");
+    config_dir
+        .parent()
+        .map(|p| p.join("nav").join(format!("{name}.graph")))
+        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/nav/{name}.graph")))
+}
+
+/// Per-profile/per-map experience file next to the nav graphs. Keyed by the
+/// profile name (stable when the roster order changes) plus a hash of the
+/// raw names, so distinct inputs never collide even after sanitizing and
+/// `../` style keys cannot escape the directory.
+fn exp_path(config_dir: &Path, profile: &str, map: &str) -> PathBuf {
+    let key = format!(
+        "{}_{}-{:016x}",
+        sanitize_component(profile, "profile"),
+        sanitize_component(map, "map"),
+        fnv1a64(profile.as_bytes(), map.as_bytes())
+    );
+    config_dir
+        .parent()
+        .map(|p| p.join("exp").join(format!("{key}.exp")))
+        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/exp/{key}.exp")))
+}
+
+/// FNV-1a over both components separated by a zero byte.
+fn fnv1a64(a: &[u8], b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in a.iter().chain(std::iter::once(&0u8)).chain(b.iter()) {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Every character that could escape a directory (separators, dots) folds
+/// to `_`. Folded names stay verbatim (no trimming): the underscore run
+/// itself is the marker of a folded traversal attempt. A name made entirely
+/// of foldable characters falls back to `fallback`.
+fn sanitize_component(s: &str, fallback: &str) -> String {
+    let safe: String = s
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -685,18 +886,11 @@ fn nav_path(config_dir: &Path, map: &str) -> PathBuf {
             }
         })
         .collect();
-    // Folded names stay verbatim (no trimming): the underscore run itself is
-    // the marker of a folded traversal attempt. Only a name made entirely of
-    // foldable characters falls back to "map".
-    let name = if safe.chars().all(|c| c == '_') {
-        "map"
+    if safe.chars().all(|c| c == '_') {
+        fallback.to_string()
     } else {
-        safe.as_str()
-    };
-    config_dir
-        .parent()
-        .map(|p| p.join("nav").join(format!("{name}.graph")))
-        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/nav/{name}.graph")))
+        safe
+    }
 }
 
 fn queue(ev: Ev) {
@@ -766,6 +960,7 @@ pub fn init() {
             items_cache: None,
             next_join: 0.0,
             next_debug: 0.0,
+            next_exp_save: 0.0,
             debug: false,
             last_now: None,
         });
@@ -851,14 +1046,23 @@ fn run_frame(st: &mut Server) {
             if me.health < st.bots[i].last_health {
                 let damage = st.bots[i].last_health - me.health;
                 st.graph.danger(me.pos, damage, now);
+                st.bots[i].brain.experience_mut().hurt(me.pos, damage);
+                st.bots[i].exp_dirty = true;
             }
             st.bots[i].last_health = me.health;
+            // Observations (sight/visit) update existing cells without
+            // changing the experience length; mark dirty so the periodic
+            // checkpoint persists them too.
+            st.bots[i].exp_dirty = true;
             let geo = engine::World(slot);
             let profile: &Profile = &st.config.profiles[st.bots[i].profile];
             let action =
                 st.bots[i]
                     .brain
                     .tick(me, &players, items, profile, &mut st.graph, now, dt, &geo);
+            if jump_rising(me.grounded, st.bots[i].last_action.2, action.buttons) {
+                st.bots[i].jumps += 1;
+            }
             st.bots[i].last_action = (action.forward, action.side, action.buttons);
             engine::drive(slot, &action, msec);
         } else if st.bots[i].respawn_at.is_some_and(|t| now >= t) {
@@ -876,6 +1080,9 @@ fn run_frame(st: &mut Server) {
     }
 
     st.dump_debug(now, dt);
+
+    // Periodic dirty checkpoint for learned experience (not per tick).
+    st.checkpoint_experience(now);
 
     // 7. Chat: deliver queued bot lines through their own say.
     if st.chat_enabled() && !st.bots.is_empty() {
@@ -961,11 +1168,23 @@ impl Pop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bot, Pop, RESPAWN_DELAY, STATE, Server};
+    use super::{Bot, Pop, RESPAWN_DELAY, STATE, Server, jump_rising};
     use crate::brain::Brain;
     use crate::config::Config;
     use crate::navigation::Graph;
+    #[test]
+    fn jump_edge_held_vs_released() {
+        // Released -> pressed while grounded: one jump.
+        assert!(jump_rising(true, 0, super::IN_JUMP));
+        // Held across ticks: no repeat.
+        assert!(!jump_rising(true, super::IN_JUMP, super::IN_JUMP));
+        // Airborne press: not counted.
+        assert!(!jump_rising(false, 0, super::IN_JUMP));
+        // Releasing the button never counts.
+        assert!(!jump_rising(true, super::IN_JUMP, 0));
+    }
     use crate::world::Profile;
+    use glam::Vec3;
     use std::path::PathBuf;
 
     fn profile(i: usize) -> Profile {
@@ -987,9 +1206,13 @@ mod tests {
             brain: Brain::default(),
             respawn_at: if dead { Some(RESPAWN_DELAY) } else { None },
             last_action: (0.0, 0.0, 0),
+            jumps: 0,
             last_health: 100.0,
             kills: 0,
             deaths: 0,
+            exp_ok: true,
+            exp_dirty: false,
+            exp_saved_len: 0,
         }
     }
 
@@ -1011,6 +1234,7 @@ mod tests {
             items_cache: None,
             next_join: 0.0,
             next_debug: 0.0,
+            next_exp_save: 0.0,
             debug: false,
             last_now: None,
         }
@@ -1142,6 +1366,79 @@ mod tests {
     #[test]
     fn respawn_delay_is_positive() {
         assert!(RESPAWN_DELAY > 0.0);
+    }
+
+    #[test]
+    fn exp_paths_are_sanitized_stable_and_collision_free() {
+        let dir = PathBuf::from("valve/addons/paravibe/config");
+        // Traversal attempts stay inside the exp directory.
+        let p = super::exp_path(&dir, "../../etc", "../maps");
+        assert!(p.starts_with("valve/addons/paravibe/exp/"));
+        assert!(!p.to_string_lossy().contains(".."));
+        // Stable per (profile, map) regardless of call order or roster order.
+        let a = super::exp_path(&dir, "sniper", "crossfire");
+        assert_eq!(a, super::exp_path(&dir, "sniper", "crossfire"));
+        // Distinct inputs never share a file, even after sanitizing.
+        let b = super::exp_path(&dir, "sniper", "de_..map");
+        let c = super::exp_path(&dir, "sniper", "de map");
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        // Swapped names differ.
+        assert_ne!(
+            super::exp_path(&dir, "sniper", "crossfire"),
+            super::exp_path(&dir, "crossfire", "sniper")
+        );
+    }
+
+    #[test]
+    fn experience_lifecycle_saves_loads_and_guards_unreadable_files() {
+        let tmp = std::env::temp_dir().join(format!("paravibe_exp_test_{}", std::process::id()));
+        let dir = tmp.join("config");
+        let mut st = server(2, 2, 0);
+        st.config_dir = dir.clone();
+        st.bots = vec![bot(2, 0, false)];
+
+        // Feed a kill at the shooter's own position and force-save.
+        st.bots[0]
+            .brain
+            .experience_mut()
+            .kill(Vec3::new(1.0, 2.0, 3.0));
+        st.save_bot_experience(2, true);
+        let path = st.exp_file("p0", "crossfire");
+        assert!(path.exists());
+
+        // A new bot for the same profile loads what was saved.
+        st.bots[0].exp_saved_len = 0;
+        st.load_bot_experience(2);
+        assert!(st.bots[0].exp_ok);
+        assert_eq!(st.bots[0].brain.experience().len(), 1);
+        assert_eq!(st.bots[0].exp_saved_len, 1);
+
+        // Corrupt the file: load fails, the bot is marked read-only and a
+        // forced save does NOT overwrite the (broken but existing) file.
+        std::fs::write(&path, b"garbage").unwrap();
+        st.load_bot_experience(2);
+        assert!(!st.bots[0].exp_ok);
+        st.save_bot_experience(2, true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"garbage");
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_only_saves_dirty_bots() {
+        let tmp = std::env::temp_dir().join(format!("paravibe_exp_ck_{}", std::process::id()));
+        let mut st = server(2, 2, 0);
+        st.config_dir = tmp.join("config");
+        st.bots = vec![bot(1, 0, false)];
+        // Nothing fed, nothing forced: no file yet, checkpoint resets timer.
+        st.checkpoint_experience(100.0);
+        assert!(!st.exp_file("p0", "crossfire").exists());
+        st.bots[0].brain.experience_mut().kill(Vec3::ZERO);
+        st.bots[0].exp_dirty = true;
+        st.checkpoint_experience(200.0);
+        assert!(st.exp_file("p0", "crossfire").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
