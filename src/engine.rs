@@ -16,7 +16,7 @@ use std::ptr;
 use glam::Vec3;
 use xash3d_ffi::common::{
     CONTENTS_LAVA, CONTENTS_SLIME, DEAD_NO, FL_CLIENT, FL_DUCKING, FL_FAKECLIENT, FL_ONGROUND,
-    FL_PROXY, MOVETYPE_FLY, MSG_ALL, SOLID_NOT,
+    FL_PROXY, FL_SPECTATOR, MOVETYPE_FLY, MSG_ALL, SOLID_NOT,
 };
 use xash3d_ffi::server::{
     DLL_FUNCTIONS, TraceResult, edict_t, enginefuncs_s, entvars_t, globalvars_t,
@@ -307,8 +307,10 @@ pub fn players() -> Vec<Player> {
         }
         // SAFETY: non-free edict from PEntityOfEntIndex; entvars read-only.
         let v: &entvars_t = unsafe { &(*e).v };
-        // Only real clients: excludes world/monster/misc edicts.
-        if v.flags & (FL_CLIENT | FL_FAKECLIENT | FL_PROXY) == 0 {
+        // Only real clients: excludes world/monster/misc edicts. A
+        // flagged observer still carries FL_CLIENT, but keep FL_SPECTATOR
+        // here so its slot stays visible to the bot budget either way.
+        if v.flags & (FL_CLIENT | FL_FAKECLIENT | FL_PROXY | FL_SPECTATOR) == 0 {
             continue;
         }
         // Kicked/disconnected clients keep their slot edict and FL_ flags
@@ -327,6 +329,10 @@ pub fn players() -> Vec<Player> {
                 (*e).v.flags |= FL_FAKECLIENT;
             }
         }
+        // HLDM StartObserver does not set FL_SPECTATOR: an observer is
+        // flagged, or in observer mode (iuser1 > 0) while nonsolid. Do not
+        // infer from death or iuser1 alone — a dead player keeps iuser1 == 0.
+        let observer = is_observer(v.flags, v.iuser1, v.solid);
         let (active, clip, ammo) = inventory(slot);
         out.push(Player {
             slot,
@@ -342,7 +348,9 @@ pub fn players() -> Vec<Player> {
             ammo,
             clip,
             longjump: has_longjump(e),
-            alive: v.deadflag == DEAD_NO && v.health > 0.0,
+            // Observers and proxy spectators hold a slot but are not alive
+            // for perception/navigation; the slot stays occupied.
+            alive: v.deadflag == DEAD_NO && v.health > 0.0 && !observer && v.flags & FL_PROXY == 0,
             grounded: v.flags & FL_ONGROUND != 0,
             water: v.waterlevel,
             ladder: v.movetype == MOVETYPE_FLY, // HL sets MOVETYPE_FLY on ladders
@@ -359,11 +367,18 @@ pub fn players() -> Vec<Player> {
             userid,
             fake: v.flags & FL_FAKECLIENT != 0,
             proxy: v.flags & FL_PROXY != 0,
+            spectator: observer,
         });
     }
     out
 }
 
+/// HLDM observer detection: FL_SPECTATOR, or observer mode (iuser1 > 0)
+/// with a nonsolid entity. Neither condition alone (dead + nonsolid, or
+/// stale iuser1 on a solid entity) counts.
+fn is_observer(flags: i32, iuser1: i32, solid: i32) -> bool {
+    flags & FL_SPECTATOR != 0 || (iuser1 > 0 && solid == SOLID_NOT)
+}
 /// HL physics key `slj` == "1" (parabot hasLongJump). No allocations: the
 /// key is a C literal and the value compared in place.
 fn has_longjump(e: *mut edict_t) -> bool {
@@ -832,6 +847,27 @@ fn chat_line(name: &str, text: &str) -> CString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_detection_matches_hldm() {
+        // Ordinary HLDM observer: iuser1 > 0, nonsolid, no FL_SPECTATOR.
+        assert!(is_observer(FL_CLIENT, 1, SOLID_NOT));
+        // Flag alone (solid observer edge, e.g. set before mode entry).
+        assert!(is_observer(
+            FL_CLIENT | FL_SPECTATOR,
+            0,
+            3 /* SOLID_SLIDEBOX */
+        ));
+        // Flag alone with iuser1 already in observer mode.
+        assert!(is_observer(FL_SPECTATOR, 2, SOLID_NOT));
+        // Dead player awaiting respawn: nonsolid but iuser1 == 0 — alive
+        // player corpse handling, not an observer.
+        assert!(!is_observer(FL_CLIENT, 0, SOLID_NOT));
+        // Stale iuser1 on a live solid player: not an observer.
+        assert!(!is_observer(FL_CLIENT, 1, 3));
+        // Neither condition.
+        assert!(!is_observer(FL_CLIENT, 0, 3));
+    }
 
     #[test]
     fn saytext_payload_fits_budget() {

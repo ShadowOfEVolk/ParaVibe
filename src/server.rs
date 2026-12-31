@@ -141,10 +141,14 @@ impl Server {
         z ^ (z >> 31)
     }
 
-    /// Humans exclude fake clients and FL_PROXY spectators (but foreign
-    /// fake/proxy clients still occupy slots, which `bot_capacity` counts).
+    /// Humans exclude fake clients, FL_PROXY spectators and ordinary
+    /// spectators (`Player::spectator`; HLDM observers). They still occupy
+    /// slots, which `bot_capacity` counts.
     fn humans(players: &[Player]) -> usize {
-        players.iter().filter(|p| !p.fake && !p.proxy).count()
+        players
+            .iter()
+            .filter(|p| !p.fake && !p.proxy && !p.spectator)
+            .count()
     }
 
     /// Total bots still allowed: `max_clients` minus the reserve minus every
@@ -1310,6 +1314,41 @@ mod tests {
         assert_eq!(Pop::decide(1, 0, st.config.bot_count, 0), Pop::Hold);
     }
 
+    #[test]
+    fn observers_do_not_count_as_humans() {
+        let st = server(4, 3, 1);
+        let human = |slot: i32| player(slot, false, false);
+        let observer = |slot: i32| crate::world::Player {
+            spectator: true,
+            ..player(slot, false, false)
+        };
+        // A dead human awaiting respawn still counts as playing; the
+        // observer is not a human but occupies a slot in the live budget.
+        let mut dead = human(1);
+        dead.alive = false;
+        let two = [dead, observer(2)];
+        assert_eq!(Server::humans(&two), 1);
+        // 4 slots, 1 reserve, 2 clients (human + observer) -> 1 bot allowed.
+        assert_eq!(st.bot_capacity(&two, 4), 1);
+        assert_eq!(
+            Pop::decide(Server::humans(&two), 0, st.config.bot_count, 1),
+            Pop::Add
+        );
+        // A second playing human makes it two -> bots must be kicked.
+        let full = [human(1), dead, observer(2)];
+        assert_eq!(Server::humans(&full), 2);
+        assert_eq!(
+            Pop::decide(Server::humans(&full), 1, st.config.bot_count, 1),
+            Pop::Kick
+        );
+        // Observer alone: zero playing humans -> no bots.
+        let alone = [observer(1)];
+        assert_eq!(Server::humans(&alone), 0);
+        assert_eq!(
+            Pop::decide(0, 1, st.config.bot_count, st.bot_capacity(&alone, 4)),
+            Pop::Kick
+        );
+    }
     #[test]
     fn reentrant_callbacks_queue_instead_of_panicking() {
         let mut st = server(1, 1, 0);

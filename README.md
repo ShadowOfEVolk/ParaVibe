@@ -3,7 +3,7 @@
 <p align="center"><b>Half-Life Deathmatch</b> · GoldSrc / Metamod · Rust 2024 · Linux i686</p>
 <p align="center"><a href="#play">Install</a> · <a href="#meet-the-roster">Personalities</a> · <a href="#inside-a-match">Gameplay</a> · <a href="#server-console">Commands</a> · <a href="#development">Development</a></p>
 
-**ParaVibe** gives the first player on an empty Half-Life server someone to fight. The moment another human joins, the bots leave. No client mod, model download, API key or inference server required.
+**ParaVibe** gives the first player on an empty Half-Life server someone to fight. When a second human enters the match, the bots leave. Spectators can watch without interrupting play. No client mod, model download, API key or inference server required.
 
 ```text
 [42] GPT-5.2-Codex: На сервере кто-то есть. Деплой пошёл.
@@ -36,13 +36,13 @@ To roll back, stop HLDS, restore the previous plugin list and restart. ParaVibe 
 
 ### Solo policy
 
-| Human players | Owned bots |
+| Humans playing | Owned bots |
 | :-- | :-- |
 | 0 | None |
 | 1 | Join one at a time, up to three by default |
 | 2 or more | Leave the match |
 
-HLTV and other plugins' fake clients occupy slots but do not count as humans. One free slot is reserved by default: a four-slot server with a single human can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
+Spectators, HLTV and other plugins' fake clients occupy slots but do not count as players. A player waiting to respawn still counts. One free slot is reserved by default: a four-slot server with a single player can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
 
 Tune the count, reserved slots, seed and chat switch in [`paravibe.toml`](config/paravibe.toml). Profile values are on a **1–10** scale in [`characters.cfg`](config/characters.cfg).
 

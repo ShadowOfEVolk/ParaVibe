@@ -56,6 +56,8 @@ pub struct Player {
     pub userid: i32,
     pub fake: bool,
     pub proxy: bool,
+    /// GoldSrc observer (FL_SPECTATOR, or iuser1 > 0 while nonsolid).
+    pub spectator: bool,
 }
 
 /// Pickup item view.
@@ -87,7 +89,7 @@ mod tests {
         let t = Trace::default();
         assert_eq!(t.hit, 0);
         let p = Player::default();
-        assert!(!p.alive && !p.fake && p.slot == 0);
+        assert!(!p.alive && !p.fake && !p.spectator && !p.proxy && p.slot == 0);
     }
 
     #[test]
