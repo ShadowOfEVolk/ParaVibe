@@ -1095,3 +1095,143 @@ fn respawn_adapts_goals_and_keeps_experience() {
         "respawned goal {goal:?} walks straight into the punished spot"
     );
 }
+/// Black-box regional-patrol regression: a graph with linked nearby
+/// waypoints (fresh home cluster) and a further reachable branch (stale).
+/// The bot must travel beyond its local area while patrolling, and still
+/// take nearby urgent health inside the recently-visited region.
+#[test]
+fn patrols_beyond_local_region_but_grabs_nearby_urgent_health() {
+    let geo = Geo { wall: false };
+    // Fixture built through the public Graph::observe API: a linked line
+    // of waypoints every 100 u (well under the 170 u longjump threshold)
+    // from x=0 out to x=1200 and back, then home spurs walked last so the
+    // home cluster ends up the most recently visited region. Hop times
+    // match ~270 u/s; the test clock starts after the walk ends.
+    fn walk(graph: &mut Graph, pts: &[Vec3], t: &mut f32, geo: &Geo) {
+        for &p in pts {
+            graph.observe(0, p, true, *t, geo);
+            *t += 100.0 / 270.0;
+        }
+    }
+    let mut graph = Graph::default();
+    let mut t = 0.0;
+    let line: Vec<Vec3> = (0..=12)
+        .map(|i| Vec3::new(i as f32 * 100.0, 0.0, 0.0))
+        .collect();
+    let mut out_and_back = line.clone();
+    out_and_back.extend(line.iter().rev().skip(1).copied());
+    walk(&mut graph, &out_and_back, &mut t, &geo);
+    // Fresh home spurs off the origin node.
+    walk(
+        &mut graph,
+        &[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            Vec3::new(0.0, 200.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -100.0, 0.0),
+            Vec3::new(0.0, -200.0, 0.0),
+            Vec3::new(0.0, -100.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+        ],
+        &mut t,
+        &geo,
+    );
+    // Start well after the fixture walk: no node is inside the fresh
+    // window, but home is far fresher than the far branch.
+    let mut now = t + 10.0;
+
+    // Drive the bot like `run` but with one persistent graph, the way the
+    // server runtime keeps a map's navigation data across ticks.
+    fn drive(
+        brain: &mut Brain,
+        graph: &mut Graph,
+        bot: &mut Player,
+        items: &[Item],
+        now: &mut f32,
+        frames: usize,
+        mut track: impl FnMut(&Player),
+    ) {
+        for _ in 0..frames {
+            track(bot);
+            let a = brain.tick(
+                bot,
+                &[],
+                items,
+                &profile(),
+                graph,
+                *now,
+                STEP,
+                &Geo { wall: false },
+            );
+            let y = a.angles.y.to_radians();
+            let fwd = Vec3::new(y.cos(), y.sin(), 0.0);
+            let right = Vec3::new(y.sin(), -y.cos(), 0.0);
+            let wish = (fwd * a.forward + right * a.side).clamp_length_max(MAX_SPEED);
+            bot.pos += wish * STEP;
+            bot.eye = bot.pos + Vec3::Z * 32.0;
+            bot.yaw = a.angles.y;
+            *now += STEP;
+            track(bot);
+        }
+    }
+
+    let mut brain = Brain::default();
+    let mut bot = me(0, Vec3::new(0.0, 0.0, 0.0));
+
+    // 1. Patrolling: home cluster is fresh, the far branch is stale — the
+    //    bot must reach beyond the local ~200 u cluster instead of pacing
+    //    between nearby waypoints. Furthest progress counts: returning
+    //    home afterwards is fine.
+    let mut farthest_x = 0.0_f32;
+    drive(&mut brain, &mut graph, &mut bot, &[], &mut now, 600, |b| {
+        farthest_x = farthest_x.max(b.pos.x);
+    }); // 9 s
+    assert!(
+        farthest_x > 700.0,
+        "never left the local region for the far branch, farthest x {farthest_x}"
+    );
+
+    // 2. Back at the recently-visited home region, badly hurt, with a
+    //    healthkit sitting right there: urgent health outranks the
+    //    recency penalty, so the bot goes and takes it.
+    let kit_pos = Vec3::new(0.0, -180.0, 0.0);
+    let kit = Item {
+        id: 1,
+        pos: kit_pos,
+        classname: "item_healthkit".into(),
+        available: true,
+    };
+    bot.pos = Vec3::new(20.0, 20.0, 0.0);
+    bot.eye = bot.pos + Vec3::Z * 32.0;
+    bot.health = 15.0;
+    let mut nearest_kit = f32::INFINITY;
+    drive(
+        &mut brain,
+        &mut graph,
+        &mut bot,
+        &[kit],
+        &mut now,
+        300,
+        |b| {
+            nearest_kit = nearest_kit.min(b.pos.distance(kit_pos));
+        },
+    ); // 4.5 s
+    assert!(
+        nearest_kit < 64.0,
+        "ignored nearby urgent health in the recent region, closest {nearest_kit}"
+    );
+
+    // 3. Healed again and no loot left: the bot resumes roaming outward
+    //    rather than pacing the same home area it just frequented.
+    bot.health = 100.0;
+    let mut widest_from_kit = 0.0_f32;
+    drive(&mut brain, &mut graph, &mut bot, &[], &mut now, 600, |b| {
+        widest_from_kit = widest_from_kit.max(b.pos.distance(kit_pos));
+    }); // 9 s
+    assert!(
+        widest_from_kit > 400.0,
+        "paces the home region instead of roaming outward, widest {widest_from_kit}"
+    );
+}

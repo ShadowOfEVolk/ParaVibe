@@ -84,6 +84,18 @@ const ASTAR_MIN_INTERVAL: f32 = 0.2;
 const TRAIL_LEN: usize = 8;
 /// Nodes visited within this window are skipped when picking a roam target.
 const ROAM_FRESH_VISIT: f32 = 8.0;
+/// Personal recent-position memory: ~1 Hz samples over this many seconds.
+const RECENT_WINDOW: f32 = 30.0;
+const RECENT_SAMPLE_DT: f32 = 1.0;
+const RECENT_SAMPLES: usize = 32;
+/// A recent sample shades this 3D radius around itself (floors respected).
+const RECENT_RADIUS_SQ: f32 = 400.0 * 400.0;
+/// Roam penalty per fully-fresh personal sample inside the radius: dwarfs
+/// the staleness ordering so the bot leaves its own footprint behind.
+const RECENT_VISIT_PENALTY: f32 = 400.0;
+/// Staleness cap for roam scoring: anything older (or from a previous map
+/// session) counts equally stale and cannot dominate the direction terms.
+const ROAM_STALE_CAP: f32 = 600.0;
 /// Clear line of sight up to this distance means walk straight at the goal.
 const DIRECT_GOAL_DIST: f32 = 240.0;
 /// Goal moves farther than this (or Some<->None): cached path is stale.
@@ -419,6 +431,12 @@ impl Graph {
 
     /// Load a graph. Malformed, truncated or corrupted records are skipped;
     /// as long as the header survives, the rest of the graph loads.
+    ///
+    /// Node ids are read from disk and remapped, so a malformed record in the
+    /// middle never drops later valid ids or rewires edges. A contiguous run
+    /// from id 0 where `x == id` is a dump shifted out by the old loader's
+    /// broken id handling; it is dropped only when unmistakable (>= 32
+    /// records), and the genuine nodes after it are kept.
     pub fn load(path: &Path) -> io::Result<Graph> {
         let meta = std::fs::metadata(path)?;
         if meta.len() > MAX_FILE_SIZE {
@@ -428,32 +446,32 @@ impl Graph {
             ));
         }
         let f = std::fs::File::open(path)?;
-        let mut g = Graph::default();
         let mut header_ok = false;
+        let mut rows: Vec<(u32, f32, f32, f32, u32, f32)> = Vec::new();
+        let mut edge_rows: Vec<(u32, u32, f32, u8)> = Vec::new();
         for line in std::io::BufReader::new(f).lines() {
             let line = line?;
             let mut it = line.split_whitespace();
             match it.next() {
                 Some("PVG1") => header_ok = true,
                 Some("N") => {
+                    let Some(id) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+                        continue;
+                    };
                     let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) else {
                         continue;
                     };
-                    let Ok(x) = x.parse::<f32>() else { continue };
-                    let Ok(y) = y.parse::<f32>() else { continue };
-                    let Ok(z) = z.parse::<f32>() else { continue };
+                    let (Ok(x), Ok(y), Ok(z)) =
+                        (x.parse::<f32>(), y.parse::<f32>(), z.parse::<f32>())
+                    else {
+                        continue;
+                    };
                     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                         continue;
                     }
                     let seen = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
                     let last = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                    let id = g.nodes.len() as u32;
-                    g.nodes.push(Node {
-                        pos: Vec3::new(x, y, z),
-                        seen,
-                        last_visit: last,
-                    });
-                    g.index.insert(cell(g.nodes[id as usize].pos), id);
+                    rows.push((id, x, y, z, seen, last));
                 }
                 Some("E") => {
                     let (Some(a), Some(b)) = (it.next(), it.next()) else {
@@ -465,26 +483,11 @@ impl Graph {
                     let Ok(cost) = it.next().unwrap_or("").parse::<f32>() else {
                         continue;
                     };
-                    if !cost.is_finite()
-                        || a >= g.nodes.len() as u32
-                        || b >= g.nodes.len() as u32
-                        || a == b
-                    {
+                    if !cost.is_finite() {
                         continue;
                     }
                     let flags = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                    g.edges.borrow_mut().insert(
-                        (a, b),
-                        Edge {
-                            cost,
-                            flags: flags & FLAG_LONGJUMP,
-                        },
-                    );
-                    let mut adj = g.adj.borrow_mut();
-                    let list = adj.entry(a).or_default();
-                    if !list.contains(&b) {
-                        list.push(b);
-                    }
+                    edge_rows.push((a, b, cost, flags));
                 }
                 _ => {} // unknown or corrupt line: skip (danger is match-local)
             }
@@ -494,6 +497,52 @@ impl Graph {
                 io::ErrorKind::InvalidData,
                 "missing PVG1 header",
             ));
+        }
+        let mut legacy = 0;
+        for (i, r) in rows.iter().enumerate() {
+            if r.0 as usize == i && r.1 == r.0 as f32 {
+                legacy += 1;
+            } else {
+                break;
+            }
+        }
+        if legacy < 32 {
+            legacy = 0;
+        }
+        let mut g = Graph::default();
+        let mut ids: HashMap<u32, u32> = HashMap::new();
+        for &(id, x, y, z, seen, last) in &rows[legacy..] {
+            if ids.contains_key(&id) {
+                continue;
+            }
+            let idx = g.nodes.len() as u32;
+            ids.insert(id, idx);
+            g.nodes.push(Node {
+                pos: Vec3::new(x, y, z),
+                seen,
+                last_visit: last,
+            });
+            g.index.insert(cell(g.nodes[idx as usize].pos), idx);
+        }
+        for (a, b, cost, flags) in edge_rows {
+            let (Some(&a), Some(&b)) = (ids.get(&a), ids.get(&b)) else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            g.edges.borrow_mut().insert(
+                (a, b),
+                Edge {
+                    cost,
+                    flags: flags & FLAG_LONGJUMP,
+                },
+            );
+            let mut adj = g.adj.borrow_mut();
+            let list = adj.entry(a).or_default();
+            if !list.contains(&b) {
+                list.push(b);
+            }
         }
         Ok(g)
     }
@@ -538,8 +587,20 @@ pub struct Route {
     /// Committed roam target node: kept until reached or stale, so free
     /// exploration does not re-plan a new course at every junction.
     roam_target: Option<u32>,
-    /// Node A* could not reach: skipped when picking the next roam target.
-    roam_skip: Option<u32>,
+    /// Nodes A* could not reach: bounded blacklist when picking roam targets.
+    roam_skip: Vec<u32>,
+    /// Personal recent-position ring: ~1 Hz samples over RECENT_WINDOW,
+    /// drives a decayed "been here lately" penalty in roam and explore.
+    recent: [(Vec3, f32); RECENT_SAMPLES],
+    recent_next: usize,
+    /// How many ring entries are populated: zeroed entries must never read
+    /// as visits to the origin.
+    recent_len: usize,
+    last_sample: f32,
+    has_sample: bool,
+    /// Reused directed-reachability scratch for roam picks: no per-pick
+    /// allocation on graphs with thousands of nodes.
+    roam_scratch: ReachScratch,
     /// Smoothed recent movement direction (flat): prefer continuing forward.
     momentum: Vec3,
 }
@@ -570,6 +631,32 @@ impl Route {
         self.pinned = Some(wp);
         self.pinned_until = now + PIN_TIME;
         self.pinned_dist = max_dist;
+    }
+
+    /// Decay-weighted personal "recently visited" pull toward `dir` from
+    /// `pos`: the 3D distance keeps floors apart, the weight decays over
+    /// RECENT_WINDOW so stale samples stop mattering (old-epoch stamps are
+    /// excluded by the age check).
+    fn recent_pull(&self, pos: Vec3, dir: Vec3, now: f32) -> f32 {
+        let mut w = 0.0;
+        for &(p, t) in &self.recent[..self.recent_len] {
+            let age = now - t;
+            if age <= 0.0 || age > RECENT_WINDOW {
+                continue;
+            }
+            let u = p - pos;
+            if u.length_squared() > RECENT_RADIUS_SQ {
+                continue;
+            }
+            let flat = Vec3::new(u.x, u.y, 0.0);
+            if flat.length_squared() > 1.0 {
+                let d = dir.dot(flat.normalize());
+                if d > 0.3 {
+                    w += (1.0 - age / RECENT_WINDOW) * d;
+                }
+            }
+        }
+        w
     }
 
     /// Trace-based exploration used when the graph has nothing useful.
@@ -625,8 +712,10 @@ impl Route {
         }
         base = base.normalize();
         // Free roam with a committed heading: straight ahead still clear ->
-        // keep going instead of rescoring all candidates every frame.
-        if goal.is_none() && self.heading.length_squared() > 0.5 {
+        // keep going instead of rescoring all candidates every frame —
+        // unless that heading runs into our own recent footprint.
+        let recent_pull = self.recent_pull(pos, base, now);
+        if goal.is_none() && self.heading.length_squared() > 0.5 && recent_pull < 0.2 {
             let t = geo.hull(pos, pos + base * max_dist, false);
             if t.fraction >= CONNECT_FRACTION {
                 let wp = pos + base * max_dist;
@@ -669,6 +758,14 @@ impl Route {
                 let flat = Vec3::new(away.x, away.y, 0.0);
                 if flat.length_squared() < max_dist * max_dist && dir.dot(flat.normalize()) > 0.3 {
                     score *= 0.3;
+                }
+            }
+            // Personal recent areas steer free exploration away from the
+            // bot's own last half minute.
+            if goal.is_none() {
+                let pull = self.recent_pull(pos, dir, now);
+                if pull > 0.0 {
+                    score *= 1.0 - (0.7 * pull).min(0.7);
                 }
             }
             if best.map_or(true, |(bs, _, _)| score > bs) {
@@ -733,6 +830,16 @@ impl Route {
             self.last_pos = pos;
             self.anchor = pos;
             self.anchor_since = now;
+        }
+        // Personal recent-region memory: sample ~1 Hz over a ~30 s window.
+        if !self.has_sample || now - self.last_sample >= RECENT_SAMPLE_DT {
+            self.recent[self.recent_next] = (pos, now);
+            self.recent_next = (self.recent_next + 1) % RECENT_SAMPLES;
+            if self.recent_len < RECENT_SAMPLES {
+                self.recent_len += 1;
+            }
+            self.last_sample = now;
+            self.has_sample = true;
         }
 
         if let Some(g) = goal.filter(|g| g.distance_squared(pos) < 16.0 * 16.0) {
@@ -878,7 +985,7 @@ impl Route {
                     Some(t) => t,
                     None => return self.explore(pos, goal, longjump, now, geo),
                 },
-                None => match self.roam_node(graph, start, pos, now, experience) {
+                None => match self.roam_node(graph, start, pos, now, experience, longjump) {
                     Some(t) => t,
                     None => return self.explore(pos, goal, longjump, now, geo),
                 },
@@ -893,13 +1000,19 @@ impl Route {
                 Some(p) => {
                     self.path = p;
                     self.idx = 0;
-                    self.roam_skip = None;
+                    self.roam_skip.clear();
                 }
                 None => {
-                    // A committed roam target we cannot reach must not be
-                    // re-picked every throttle window: drop and blacklist it.
+                    // Committed roam targets we cannot reach must not be
+                    // re-picked every throttle window: drop and blacklist a
+                    // bounded set so pick_roam cannot cycle through them.
                     if goal.is_none() {
-                        self.roam_skip = Some(target);
+                        if !self.roam_skip.contains(&target) {
+                            self.roam_skip.push(target);
+                        }
+                        if self.roam_skip.len() > 4 {
+                            self.roam_skip.remove(0);
+                        }
                         self.roam_target = None;
                     }
                     return self.explore(pos, goal, longjump, now, geo);
@@ -939,7 +1052,17 @@ impl Graph {
     /// damaged spots; used for roaming when there is no goal.
     #[cfg(test)]
     fn roaming_node(&self, exclude: u32, now: f32) -> Option<u32> {
-        self.pick_roam(exclude, now, Vec3::ZERO, Vec3::ZERO, None, None)
+        self.pick_roam(
+            exclude,
+            now,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            None,
+            &[],
+            &[],
+            true,
+            &mut ReachScratch::default(),
+        )
     }
 
     /// Frontier roam target: linked, stale (least-recently-visited first),
@@ -954,42 +1077,67 @@ impl Graph {
         from: Vec3,
         dir: Vec3,
         xp: Option<&crate::experience::Experience>,
-        skip: Option<u32>,
+        skip: &[u32],
+        recent: &[(Vec3, f32)],
+        allow_longjump: bool,
+        reach: &mut ReachScratch,
     ) -> Option<u32> {
-        // Nodes touched by any edge; isolated spots (e.g. a stale (0,0,0)
-        // node left over from an old save) are unreachable and never roam
-        // targets.
+        // Mark everything reachable from `exclude` along actual directed
+        // edges (longjump gated): only those can ever be roam targets, and
+        // the expensive danger lookups below run for this set alone.
         let adj = self.adj.borrow();
-        let mut linked = vec![false; self.nodes.len()];
-        for (&a, list) in adj.iter() {
-            if (a as usize) < linked.len() {
-                linked[a as usize] = true;
+        let edges = self.edges.borrow();
+        reach.epoch = reach.epoch.wrapping_add(1);
+        let epoch = reach.epoch;
+        if reach.mark.len() < self.nodes.len() {
+            reach.mark.resize(self.nodes.len(), 0);
+        }
+        let mut stack = std::mem::take(&mut reach.stack);
+        if (exclude as usize) < self.nodes.len() {
+            stack.push(exclude);
+        }
+        while let Some(v) = stack.pop() {
+            if (v as usize) >= self.nodes.len() || reach.mark[v as usize] == epoch {
+                continue;
             }
-            for &b in list {
-                if (b as usize) < linked.len() {
-                    linked[b as usize] = true;
+            reach.mark[v as usize] = epoch;
+            if let Some(list) = adj.get(&v) {
+                for &s in list {
+                    if reach.mark.get(s as usize).is_none_or(|&m| m == epoch) {
+                        continue;
+                    }
+                    let lj = edges
+                        .get(&(v, s))
+                        .is_some_and(|e| e.flags & FLAG_LONGJUMP != 0);
+                    if lj && !allow_longjump {
+                        continue;
+                    }
+                    stack.push(s);
                 }
             }
         }
+        reach.stack = stack;
         let dir_ok = dir.length_squared() > 0.5;
         let mut best: Option<(f32, u32)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
             let id = i as u32;
-            let personal = xp.map_or(0.0, |x| x.danger(n.pos));
-            if id == exclude
-                || Some(id) == skip
-                || self.danger_at(n.pos, now) + personal > 25.0
-                || !linked[i]
-            {
+            // Cheap reachability/blacklist filters first; danger and
+            // personal-history checks only for plausible candidates.
+            if reach.mark[i] != epoch || id == exclude || skip.contains(&id) {
                 continue;
             }
-            // Fresh only within this epoch: timestamps from a future map
-            // session must not count as fresh visits.
+            let personal = xp.map_or(0.0, |x| x.danger(n.pos));
+            if self.danger_at(n.pos, now) + personal > 25.0 {
+                continue;
+            }
+            // Small clock offsets should not make a fresh trail a new destination.
             let age = now - n.last_visit;
             if age.abs() < ROAM_FRESH_VISIT {
                 continue;
             }
-            let mut s = -n.last_visit;
+            // Bounded staleness: prior-session timestamps must not swamp
+            // the direction and personal-history terms below.
+            let mut s = age.clamp(0.0, ROAM_STALE_CAP);
             if dir_ok {
                 let u = n.pos - from;
                 let flat = Vec3::new(u.x, u.y, 0.0);
@@ -1002,6 +1150,21 @@ impl Graph {
                     }
                 }
             }
+            // Decay-weighted personal visits: a region this bot paced in
+            // recently is worth leaving; old-epoch stamps (age < 0) count
+            // for nothing.
+            let mut visits = 0.0;
+            for &(p, t) in recent {
+                let sa = now - t;
+                if sa <= 0.0 || sa > RECENT_WINDOW {
+                    continue;
+                }
+                let distance_sq = n.pos.distance_squared(p);
+                if distance_sq < RECENT_RADIUS_SQ {
+                    visits += (1.0 - sa / RECENT_WINDOW) * (1.0 - distance_sq / RECENT_RADIUS_SQ);
+                }
+            }
+            s -= RECENT_VISIT_PENALTY * visits;
             if best.map_or(true, |(bs, _)| s > bs) {
                 best = Some((s, id));
             }
@@ -1021,6 +1184,7 @@ impl Route {
         pos: Vec3,
         now: f32,
         xp: &crate::experience::Experience,
+        longjump: bool,
     ) -> Option<u32> {
         if let Some(t) = self.roam_target {
             let n = &graph.nodes[t as usize];
@@ -1042,10 +1206,29 @@ impl Route {
         } else {
             Vec3::ZERO
         };
-        let t = graph.pick_roam(start, now, pos, dir, Some(xp), self.roam_skip)?;
+        let t = graph.pick_roam(
+            start,
+            now,
+            pos,
+            dir,
+            Some(xp),
+            &self.roam_skip,
+            &self.recent[..self.recent_len],
+            longjump,
+            &mut self.roam_scratch,
+        )?;
         self.roam_target = Some(t);
         Some(t)
     }
+}
+
+/// Reused directed-reachability marks for roam picks: version-stamped so
+/// clearing between picks is free.
+#[derive(Default)]
+struct ReachScratch {
+    mark: Vec<u32>,
+    epoch: u32,
+    stack: Vec<u32>,
 }
 
 #[cfg(test)]
@@ -1358,6 +1541,75 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_legacy_shifted_prefix_and_keeps_valid_suffix() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("pvg_legacy_{}.nav", std::process::id()));
+
+        // Legacy bug signature: a long contiguous run from id 0 where x == id
+        // (the old loader shifted coordinates), followed by genuine nodes.
+        let mut s = String::from("PVG1\n");
+        for i in 0..40u32 {
+            s.push_str(&format!("N {} {} 0.0 0.0 1 0.0\n", i, i));
+        }
+        for i in 40..45u32 {
+            s.push_str(&format!("N {} {}.0 0.0 0.0 1 0.0\n", i, 1000 + i));
+        }
+        s.push_str("E 40 41 10.0 0\nE 41 42 10.0 0\n");
+        // Edges touching the corrupted prefix must be dropped, not rewired.
+        s.push_str("E 0 41 10.0 0\nE 39 44 10.0 0\n");
+        std::fs::write(&path, &s).unwrap();
+        let g = Graph::load(&path).unwrap();
+        assert_eq!(g.len(), 5, "legacy prefix dropped, genuine suffix kept");
+        assert!(
+            g.nodes.iter().all(|n| n.pos.x >= 1000.0),
+            "no phantom origin nodes"
+        );
+        assert_eq!(g.edges.borrow().len(), 2, "edges touching prefix dropped");
+        assert_eq!(
+            g.astar(0, 2, false, 0.0).unwrap(),
+            vec![0, 1, 2],
+            "suffix ids remapped densely and routable"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // A short run (3 records) with x == id is legitimate: keep it.
+        let mut s = String::from("PVG1\n");
+        for i in 0..3u32 {
+            s.push_str(&format!("N {} {} 0.0 0.0 1 0.0\n", i, i));
+        }
+        std::fs::write(&path, &s).unwrap();
+        let g = Graph::load(&path).unwrap();
+        assert_eq!(g.len(), 3, "short x == id match is not discarded");
+        let _ = std::fs::remove_file(&path);
+
+        // Malformed node in the middle: later valid ids survive; only edges
+        // touching the hole are dropped and the rest stay wired correctly.
+        let s = "PVG1\n\
+                 N 0 0.0 0.0 0.0 1 0.0\n\
+                 N 1 10.0 0.0 0.0 1 0.0\n\
+                 N 2 not a node\n\
+                 N 3 20.0 0.0 0.0 1 0.0\n\
+                 N 4 30.0 0.0 0.0 1 0.0\n\
+                 E 0 1 10.0 0\n\
+                 E 1 2 5.0 0\n\
+                 E 1 4 20.0 0\n";
+        std::fs::write(&path, s).unwrap();
+        let g = Graph::load(&path).unwrap();
+        assert_eq!(
+            g.len(),
+            4,
+            "later valid ids survive a malformed middle node"
+        );
+        assert_eq!(
+            g.edges.borrow().len(),
+            2,
+            "only edges into the hole dropped"
+        );
+        assert_eq!(g.astar(0, 3, false, 0.0).unwrap(), vec![0, 1, 3]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn save_load_roundtrip_and_corruption_tolerant() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("pvg_test_{}.nav", std::process::id()));
@@ -1378,6 +1630,11 @@ mod tests {
         g.save(&path).unwrap();
         let g2 = Graph::load(&path).unwrap();
         assert_eq!(g2.len(), 3);
+        for (saved, loaded) in g.nodes.iter().zip(&g2.nodes) {
+            assert_eq!(loaded.pos, saved.pos);
+            assert_eq!(loaded.seen, saved.seen);
+            assert!((loaded.last_visit - saved.last_visit).abs() < 0.006);
+        }
         assert_eq!(g2.edges.borrow().len(), g.edges.borrow().len());
         // Damage memory is match-local: never persisted, always empty on load.
         assert_eq!(g2.danger_at(Vec3::new(200.0, 0.0, 0.0), 3.0), 0.0);
@@ -1991,6 +2248,186 @@ mod tests {
         assert!(
             w1.distance(w2) < 1.0,
             "explore keeps its waypoint while the way is clear"
+        );
+    }
+
+    /// Fork: start node 0, two reachable choices — node 1 at the origin,
+    /// node 2 at +X. Picks root at node 0 (the excluded start).
+    fn fork_graph() -> Graph {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[
+                Vec3::new(-150.0, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::new(150.0, 0.0, 0.0),
+            ],
+            &Flat,
+        );
+        g.nodes[1].last_visit = 20.0;
+        g.nodes[2].last_visit = 10.0;
+        g
+    }
+
+    fn pick(g: &Graph, r: &mut Route, lj: bool) -> Option<u32> {
+        g.pick_roam(
+            0,
+            100.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            None,
+            &[],
+            &r.recent[..r.recent_len],
+            lj,
+            &mut r.roam_scratch,
+        )
+    }
+
+    #[test]
+    fn recent_sample_redirects_roam_and_expires() {
+        let g = fork_graph();
+        let mut r = Route::default();
+        // Node 2 is staler: the baseline pick with no personal history.
+        assert_eq!(pick(&g, &mut r, false), Some(2));
+        // Fresh personal samples right at node 2: leave it, take node 1.
+        for i in 0..3usize {
+            r.recent[i] = (g.nodes[2].pos, 99.0);
+        }
+        r.recent_len = 3;
+        assert_eq!(
+            pick(&g, &mut r, false),
+            Some(1),
+            "recently paced area is left"
+        );
+        // The same samples past RECENT_WINDOW: expired, node 2 wins again.
+        for s in &mut r.recent[..3] {
+            s.1 = 100.0 - RECENT_WINDOW - 0.5;
+        }
+        assert_eq!(
+            pick(&g, &mut r, false),
+            Some(2),
+            "expired sample stops biasing"
+        );
+        // Future stamps (previous map epoch) never count as visits.
+        for s in &mut r.recent[..3] {
+            s.1 = 150.0;
+        }
+        assert_eq!(pick(&g, &mut r, false), Some(2), "old-epoch stamp ignored");
+    }
+
+    #[test]
+    fn roam_still_picks_when_one_choice_was_recently_visited() {
+        let mut g = fork_graph();
+        // Push the second choice past the personal radius; samples at node
+        // 1 shade it (distance ~0) but cannot reach node 2 (500u > 400).
+        g.nodes[2].pos = Vec3::new(500.0, 0.0, 0.0);
+        g.nodes[1].last_visit = 50.0; // staler: baseline pick
+        g.nodes[2].last_visit = 90.0;
+        let mut r = Route::default();
+        assert_eq!(pick(&g, &mut r, true), Some(1));
+        for i in 0..3usize {
+            r.recent[i] = (g.nodes[1].pos, 99.0);
+        }
+        r.recent_len = 3;
+        assert_eq!(
+            pick(&g, &mut r, true),
+            Some(2),
+            "nearby-only fallback: the choice outside the shaded radius wins"
+        );
+    }
+
+    #[test]
+    fn different_personal_histories_pick_different_nodes() {
+        let g = fork_graph();
+        let mut a = Route::default();
+        a.recent[0] = (g.nodes[1].pos, 99.0);
+        a.recent_len = 1;
+        let mut b = Route::default();
+        b.recent[0] = (g.nodes[2].pos, 99.0);
+        b.recent_len = 1;
+        assert_eq!(pick(&g, &mut a, false), Some(2));
+        assert_eq!(
+            pick(&g, &mut b, false),
+            Some(1),
+            "opposite history, opposite pick"
+        );
+    }
+
+    #[test]
+    fn roam_follows_directed_reachability() {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[Vec3::ZERO, Vec3::new(150.0, 0.0, 0.0)],
+            &Flat,
+        );
+        // Disconnected older cluster, linked internally: must never be a
+        // roam target because no directed edge leads to it from node 0.
+        walk(
+            &mut g,
+            2,
+            5.0,
+            &[Vec3::new(800.0, 800.0, 0.0), Vec3::new(900.0, 800.0, 0.0)],
+            &Flat,
+        );
+        let mut r = Route::default();
+        assert_eq!(
+            pick(&g, &mut r, false),
+            Some(1),
+            "reachable via the directed edge"
+        );
+        g.remove_edge(0, 1);
+        assert_eq!(
+            pick(&g, &mut r, false),
+            None,
+            "no directed edge: the old cluster is not picked either"
+        );
+    }
+
+    #[test]
+    fn roam_respects_longjump_gate() {
+        let mut g = Graph::default();
+        // 300u gap: connected only through a longjump edge.
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[Vec3::new(200.0, 200.0, 0.0), Vec3::new(500.0, 200.0, 0.0)],
+            &Flat,
+        );
+        let mut r = Route::default();
+        assert_eq!(
+            pick(&g, &mut r, false),
+            None,
+            "longjump-only neighbor unreachable on foot"
+        );
+        assert_eq!(
+            pick(&g, &mut r, true),
+            Some(1),
+            "reachable when longjump allowed"
+        );
+    }
+
+    #[test]
+    fn explore_avoids_personally_recent_area() {
+        let mut r = Route::default();
+        let now = 50.0;
+        // The bot paced toward +X in the last seconds; free exploration
+        // must not commit straight back into that footprint.
+        for i in 0..4u32 {
+            r.recent[i as usize] = (Vec3::new(120.0 + 60.0 * i as f32, 0.0, 0.0), now - 1.0);
+        }
+        r.recent_len = 4;
+        r.heading = Vec3::X;
+        let wp = r.explore(Vec3::ZERO, None, false, now, &Flat);
+        let dir = (wp - Vec3::ZERO).normalize();
+        assert!(
+            dir.dot(Vec3::X) < 0.5,
+            "explore turned away from its own recent region, dir {dir}"
         );
     }
 }

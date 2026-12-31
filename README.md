@@ -77,7 +77,7 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | :-- | :-- |
 | [Perception](src/perception.rs) | Field of view and sight traces gate visual contact. Sounds, last sightings and frequently visited places guide a search after contact breaks. |
 | [Decisions](src/strategy.rs) | A bot weighs fighting, retreating, investigating and finding equipment. Short commitments keep it from reversing direction every frame. |
-| [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. Bots explore when a route is missing and rotate away from overused positions. |
+| [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. On patrol, each bot prefers reachable areas it hasn't visited recently. Nearby supplies and threats can still draw it back. |
 | [Resource control](src/supplies.rs) | Weigh stock weapons, compatible ammunition, health, armor and Long Jump against what the bot already carries. An observed pickup starts an estimated return timer, not a guarantee that the item will be there. |
 | [Personal experience](src/experience.rs) | Remember firing positions that produced kills, sight lines onto busy routes and places where the bot took damage. A quiet lookout loses value, so the bot moves on. |
 | [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
