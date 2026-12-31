@@ -37,6 +37,10 @@ const GAUSS_MAX_GAP: f32 = 620.0; // widest gap worth a Gauss jump
 const GAUSS_HBOOST: f32 = 720.0; // simulated recoil velocity, horizontal
 const GAUSS_VBOOST: f32 = 420.0; // simulated recoil velocity, vertical
 const GAUSS_COOLDOWN: f32 = 2.0;
+const GAUSS_MIN_DIST: f32 = 550.0; // route boost only on long legs, not strolls
+const GAUSS_ROUTE_PERIOD: f32 = 9.0; // minimum seconds between route boosts
+const GAUSS_BOOST_SPEED: f32 = 240.0; // comfortably below the 270 run ceiling
+const GAUSS_CEIL: f32 = 90.0; // headroom needed above the launch spot
 const DODGE_RANGE: f32 = 500.0;
 const DODGE_PERIOD: f32 = 0.7; // seconds per strafe direction in combat
 // Optional bhop (never for gaps/LJ, those have their own paths).
@@ -119,7 +123,9 @@ pub struct Movement {
     hopped: bool,     // emitted a hop on the previous frame(s), no lift-off yet
     dodge_cd: f32,    // shared combat-dodge cooldown, gates hops in combat too
     gauss_cd: f32,
-    gauss_charge: f32, // >0 while charging the gauss secondary
+    gauss_route_cd: f32, // shared with GAUSS_COOLDOWN at release, gates route boosts
+    gauss_charge: f32,   // >0 while charging the gauss secondary
+    gauss_route: bool,   // charging for a route boost (keep running) vs a gap edge (hold)
     gauss_aim: Vec3,
 }
 
@@ -141,6 +147,7 @@ impl Movement {
     pub fn step(&mut self, input: &Input, geo: &impl Geometry) -> Motion {
         let dt = input.dt.max(1e-4);
         self.gauss_cd = (self.gauss_cd - dt).max(0.0);
+        self.gauss_route_cd = (self.gauss_route_cd - dt).max(0.0);
         self.lj_cd = (self.lj_cd - dt).max(0.0);
         if input.on_ground {
             self.hop_cd = (self.hop_cd - dt).max(0.0);
@@ -213,13 +220,75 @@ impl Movement {
         }
 
         // Gauss secondary: hold the aim (the brain fires) until charged, then the
-        // release frame jumps into the recoil impulse.
+        // release frame jumps into the recoil impulse. Re-check the reason for
+        // the charge every frame: abort without firing if it went away.
         if self.gauss_charge > 0.0 {
+            if self.gauss_route {
+                // Route boost: keep running toward the destination the whole
+                // charge (and on the release frame below) — never brake.
+                let (f, s) = body_move(dir, input.yaw, input.max_speed);
+                m.forward = f;
+                m.side = s;
+                m.buttons |= if f > 0.0 {
+                    IN_FORWARD
+                } else if f < 0.0 {
+                    IN_BACK
+                } else {
+                    0
+                };
+                m.buttons |= if s > 0.0 {
+                    IN_MOVERIGHT
+                } else if s < 0.0 {
+                    IN_MOVELEFT
+                } else {
+                    0
+                };
+            }
+            // Per-frame: only the cheap checks. The expensive full-arc
+            // ceiling/landing traces run at launch and once on the release
+            // frame from the final position.
+            let abort = !input.gauss_ready
+                || input.threat.is_some()
+                || !input.on_ground
+                || !path_clear(geo, input.pos, input.pos + dir * 48.0, input.ducked)
+                || (self.gauss_route
+                    && geo.hazardous(input.pos + dir * (speed * input.dt + HOT_LOOKAHEAD)));
+            if abort {
+                self.gauss_charge = 0.0;
+                if self.gauss_route {
+                    // Cooldown the route boost too: no instant retry spam.
+                    self.gauss_route_cd = GAUSS_ROUTE_PERIOD;
+                    self.gauss_route = false;
+                }
+                return m; // brain sees aim drop and stops firing
+            }
             self.gauss_charge += dt;
+            // Keep the recoil aim behind/below the *moving* player so the thrust
+            // stays aligned with the current course, not the spot we stood at.
+            self.gauss_aim = input.pos - dir * 80.0 - Vec3::Z * 56.0;
             m.aim = Some(self.gauss_aim);
             if self.gauss_charge >= GAUSS_CHARGE_TIME {
+                let route = self.gauss_route;
+                if route
+                    && (!ceiling_clear(geo, input.pos, input.ducked)
+                        || !safe_gauss_landing(geo, input.pos, dir, input.ducked))
+                {
+                    // Release spot went unsafe while running: abort with the
+                    // route cooldown, keep the run motion, drop the aim.
+                    self.gauss_charge = 0.0;
+                    self.gauss_route = false;
+                    self.gauss_route_cd = GAUSS_ROUTE_PERIOD;
+                    return m;
+                }
                 self.gauss_charge = 0.0;
-                m.forward = input.max_speed; // leap into the released impulse
+                self.gauss_cd = GAUSS_COOLDOWN;
+                self.gauss_route_cd = GAUSS_ROUTE_PERIOD;
+                self.gauss_route = false;
+                if !route {
+                    // Gap charge leaps from a standstill into the impulse;
+                    // a route boost already runs (set above) and keeps it.
+                    m.forward = input.max_speed;
+                }
                 m.buttons |= IN_FORWARD | IN_JUMP;
             }
             // else: keep charging, hold position at the edge, aim stays Some
@@ -314,6 +383,7 @@ impl Movement {
                     && self.gauss_cd <= 0.0
                     && width <= GAUSS_MAX_GAP
                     && width > LONGJUMP_MAX_GAP.min(speed * 1.1)
+                    && ceiling_clear(geo, input.pos, input.ducked)
                     && safe_gauss_landing(geo, input.pos, dir, input.ducked);
 
                 let far = far + dir * near_t;
@@ -370,6 +440,31 @@ impl Movement {
         }
         self.edge_t = 0.0;
         self.edge_dir = 0.0;
+
+        // Occasional route boost: a long, flat, clear leg with spare cooldown
+        // turns a plain run into a Gauss recoil leap. Never on short legs (no
+        // spam) and only when a longjump is unusable or just spent, so the
+        // cheaper LJ keeps priority.
+        let lj_useful = input.longjump && dist > FLAT_LJ_MIN_DIST;
+        let vel_flat = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
+        if input.gauss_ready
+            && self.lj_cd <= 0.0
+            && !lj_useful
+            && self.gauss_route_cd <= 0.0
+            && dist > GAUSS_MIN_DIST
+            && speed >= GAUSS_BOOST_SPEED
+            && vel_flat.dot(dir) / speed.max(1.0) >= BHOP_MIN_COURSE_GAIN
+            && flat_runway(geo, input.pos, dir, input.ducked)
+            && ceiling_clear(geo, input.pos, input.ducked)
+            && safe_gauss_landing(geo, input.pos, dir, input.ducked)
+        {
+            self.gauss_charge = input.dt.max(1e-4);
+            self.gauss_route = true;
+            self.gauss_aim = input.pos - dir * 80.0 - Vec3::Z * 56.0;
+            m.aim = Some(self.gauss_aim);
+            (m.forward, m.side) = body_move(dir, input.yaw, input.max_speed);
+            return;
+        }
 
         // Frequent longjump on long, flat, safe ground at high speed.
         if input.longjump
@@ -635,6 +730,16 @@ fn flat_runway(geo: &impl Geometry, from: Vec3, dir: Vec3, duck: bool) -> bool {
 /// A floor worth standing on but too hot to land on.
 fn hazard_at(geo: &impl Geometry, p: Vec3) -> bool {
     geo.hazardous(p - Vec3::Z * 4.0) || geo.hazardous(p + Vec3::Z * 4.0)
+}
+
+/// Headroom above `p` for a Gauss leap: no low ceiling right overhead.
+fn ceiling_clear(geo: &impl Geometry, p: Vec3, duck: bool) -> bool {
+    let t = geo.hull(
+        p + Vec3::Z * 36.0,
+        p + Vec3::Z * 36.0 + Vec3::Z * GAUSS_CEIL,
+        duck,
+    );
+    t.fraction >= 1.0 && !t.start_solid
 }
 
 /// Simulate a Gauss-jump arc and check it ends on safe, reachable floor.
@@ -1463,6 +1568,181 @@ mod tests {
             has(&m, IN_DUCK),
             "mandatory longjump over a gap ignores the bhop rest window"
         );
+    }
+
+    #[test]
+    fn route_boost_only_on_long_clear_legs() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        // No longjump module -> LJ unusable -> route boost fires.
+        inp.gauss_ready = true;
+        let m = mv.step(&inp, &geo);
+        assert!(
+            m.aim.is_some(),
+            "long flat leg without LJ: gauss route boost"
+        );
+        assert!(!has(&m, IN_JUMP), "charge frame does not jump yet");
+        // Same leg, but the destination is close: no spam boost.
+        let mut mv2 = Movement::default();
+        inp.destination = Vec3::new(300.0, 0.0, 0.0);
+        let m2 = mv2.step(&inp, &geo);
+        assert!(
+            m2.aim.is_none() && !has(&m2, IN_JUMP),
+            "short stroll: no boost"
+        );
+    }
+
+    #[test]
+    fn route_boost_prefers_longjump_and_respects_cooldown() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(320.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        inp.gauss_ready = true;
+        let m = mv.step(&inp, &geo);
+        assert!(
+            has(&m, IN_DUCK) && m.aim.is_none(),
+            "usable LJ beats a route boost"
+        );
+        // LJ spent -> its cooldown blocks; gauss route cooldown still fresh too.
+        inp.on_ground = false;
+        for _ in 0..5 {
+            let _ = mv.step(&inp, &geo);
+        }
+        inp.on_ground = true;
+        let m2 = mv.step(&inp, &geo);
+        assert!(m2.aim.is_none(), "no route boost right after the LJ");
+    }
+
+    #[test]
+    fn route_boost_aim_tracks_motion_and_releases_with_jump() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        let _ = mv.step(&inp, &geo); // start charging
+        let mut release_aim = None;
+        let mut released = false;
+        let mut ran = true;
+        for _ in 0..64 {
+            inp.pos.x += 280.0 * inp.dt; // keep moving while charging
+            let m = mv.step(&inp, &geo);
+            if !has(&m, IN_JUMP) {
+                ran &= m.forward > 0.0 && has(&m, IN_FORWARD);
+            }
+            if has(&m, IN_JUMP) {
+                released = true;
+                release_aim = m.aim;
+                break;
+            }
+            assert!(m.aim.is_some(), "aim held every charge frame");
+        }
+        assert!(released, "boost releases within charge time");
+        assert!(ran, "route charge runs toward the goal every frame");
+        let aim = release_aim.expect("release keeps the aim");
+        assert!(
+            aim.x > inp.pos.x - 200.0 && aim.x < inp.pos.x && aim.z < inp.pos.z,
+            "aim recomputed behind/below the moved player, got {:?} vs {:?}",
+            aim,
+            inp.pos
+        );
+    }
+
+    #[test]
+    fn charge_aborts_when_gauss_lost_or_threat_appears() {
+        let mut geo = Mock::flat();
+        geo.floors[0].1 = 5500.0;
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        assert!(mv.step(&inp, &geo).aim.is_some(), "charging started");
+        // Weapon lost mid-charge: no aim, no release jump...
+        inp.gauss_ready = false;
+        let m = mv.step(&inp, &geo);
+        assert!(m.aim.is_none() && !has(&m, IN_JUMP), "abort on lost gauss");
+        // ...and the abort starts the route cooldown: no instant retry spam.
+        inp.gauss_ready = true;
+        inp.destination.x = 5000.0;
+        for _ in 0..590 {
+            inp.pos += inp.velocity * inp.dt;
+            let m = mv.step(&inp, &geo);
+            assert!(m.aim.is_none(), "must stay cooled down after an abort");
+        }
+        for _ in 0..15 {
+            inp.pos += inp.velocity * inp.dt;
+            if mv.step(&inp, &geo).aim.is_some() {
+                inp.threat = Some(inp.pos + Vec3::X * 200.0);
+                assert!(mv.step(&inp, &geo).aim.is_none());
+                return;
+            }
+        }
+        panic!("boost unavailable after cooldown");
+    }
+
+    #[test]
+    fn route_boost_needs_240_speed() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(239.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        let m = mv.step(&inp, &geo);
+        assert!(m.aim.is_none(), "below 240 u/s: no boost");
+        inp.velocity = Vec3::new(269.9, 0.0, 0.0);
+        let m2 = mv.step(&inp, &geo);
+        assert!(m2.aim.is_some(), "269.9 u/s run speed: boost available");
+    }
+
+    #[test]
+    fn route_boost_blocked_by_wall_or_low_ceiling() {
+        let mut geo = Mock {
+            floors: vec![(-2000.0, 2000.0, 0.0)],
+            walls: vec![(300.0, 0.0, 72.0)], // wall cuts the route
+            hazards: vec![],
+        };
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(1500.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        assert!(mv.step(&inp, &geo).aim.is_none(), "walled route: no boost");
+        // Same leg under a low ceiling: still no boost.
+        geo.walls.clear();
+        let ceil = Mock {
+            floors: vec![(-2000.0, 2000.0, 0.0), (-2000.0, 2000.0, 40.0)],
+            walls: vec![],
+            hazards: vec![],
+        };
+        let m = mv.step(&inp, &ceil);
+        assert!(m.aim.is_none(), "low ceiling: no boost");
     }
 
     #[test]

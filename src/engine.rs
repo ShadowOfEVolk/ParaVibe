@@ -350,6 +350,7 @@ pub fn players() -> Vec<Player> {
             velocity: v.velocity,
             yaw: v.v_angle.y,
             pitch: v.v_angle.x,
+            zoomed: v.fov > 0.0 && v.fov < 90.0,
             health: v.health,
             armor: v.armorvalue,
             weapons: v.weapons as u32,
@@ -789,12 +790,22 @@ pub struct World(pub i32);
 
 impl Geometry for World {
     fn trace(&self, from: Vec3, to: Vec3) -> Trace {
-        trace_impl(from, to, 0, skip_edict(self.0))
+        trace_impl(from, to, 0, skip_edict(self.0), false)
+    }
+
+    fn sound_trace(&self, from: Vec3, to: Vec3) -> Trace {
+        trace_impl(from, to, 0, skip_edict(self.0), true)
     }
 
     fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace {
         // GoldSrc hulls: 1 = standing player, 3 = crouching player.
-        trace_impl(from, to, if duck { 3 } else { 1 }, skip_edict(self.0))
+        trace_impl(
+            from,
+            to,
+            if duck { 3 } else { 1 },
+            skip_edict(self.0),
+            false,
+        )
     }
 
     fn hazardous(&self, point: Vec3) -> bool {
@@ -816,7 +827,7 @@ fn skip_edict(slot: i32) -> *mut edict_t {
 
 /// Runs one GoldSrc trace and copies the result into an owned [`Trace`]
 /// immediately, so the engine's trace globals are not aliased.
-fn trace_impl(from: Vec3, to: Vec3, hull: i32, skip: *mut edict_t) -> Trace {
+fn trace_impl(from: Vec3, to: Vec3, hull: i32, skip: *mut edict_t, ignore_players: bool) -> Trace {
     if !ready() {
         return Trace::default();
     }
@@ -829,7 +840,7 @@ fn trace_impl(from: Vec3, to: Vec3, hull: i32, skip: *mut edict_t) -> Trace {
         eng!(pfnTraceLine(
             &from as *const Vec3 as *const f32,
             &to as *const Vec3 as *const f32,
-            0, // do NOT ignore monsters: bullets and LOS hit players
+            i32::from(ignore_players),
             skip,
             &mut r,
         ));
@@ -851,6 +862,24 @@ fn trace_impl(from: Vec3, to: Vec3, hull: i32, skip: *mut edict_t) -> Trace {
         all_solid: r.fAllSolid != 0,
         hit: if r.pHit.is_null() { 0 } else { index(r.pHit) },
     }
+}
+
+/// Pre-touch only: the game DLL can stop or delete the bolt on impact.
+pub(crate) fn bolt_bearing(projectile: *mut edict_t) -> Option<Vec3> {
+    if !ready() || is_free(projectile) {
+        return None;
+    }
+    // SAFETY: the engine owns the live touch argument and classname string.
+    let v = unsafe { &(*projectile).v };
+    if v.velocity.length_squared() < 1.0 {
+        return None;
+    }
+    let name = eng!(pfnSzFromIndex(v.classname));
+    if name.is_null() || unsafe { CStr::from_ptr(name) }.to_bytes() != b"crossbow_bolt" {
+        return None;
+    }
+    // Direction only: don't resolve the owner or infer the shooter's range.
+    Some(v.origin - v.velocity.normalize() * 512.0)
 }
 
 /// Entity index (1-based) of an edict; 0 for null/world.

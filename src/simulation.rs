@@ -1120,6 +1120,63 @@ fn run_hz100(brain: &mut Brain, bot: &mut Player, now: &mut f32, frames: usize) 
 }
 
 #[test]
+fn rear_running_and_incoming_damage_turn_the_view_without_blind_fire() {
+    use crate::hearing::{Kind, Noise};
+    for kind in [Kind::Step, Kind::Damage, Kind::Shot(6)] {
+        let mut brain = Brain::default();
+        let mut bot = me(1, Vec3::ZERO);
+        bot.health = 100.0;
+        let mut now = SIM_START;
+        brain.noise(
+            Noise {
+                slot: if kind == Kind::Damage { 0 } else { 2 },
+                kind,
+                pos: -Vec3::X * 350.0,
+                volume: 1.0,
+            },
+            now,
+        );
+        let frames = run_hz100(&mut brain, &mut bot, &mut now, 60);
+        assert!(
+            frames
+                .iter()
+                .any(|a| angle_diff(a.angles.y, 180.0).abs() < 25.0),
+            "{kind:?} behind the bot must draw its attention"
+        );
+        assert!(frames.iter().all(|a| a.buttons & combat::IN_ATTACK == 0));
+    }
+}
+
+#[test]
+fn footsteps_redirect_the_watch_without_abandoning_the_perch() {
+    use crate::hearing::{Kind, Noise};
+    let mut brain = Brain::default();
+    let mut bot = perch_bot();
+    let mut now = SIM_START;
+    run_balcony(&mut brain, &mut bot, &[], &mut now, 80);
+    assert_eq!(brain.intent(), "position");
+    let start = bot.pos;
+    let yaw = bot.yaw.to_radians();
+    let behind = -Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    brain.noise(
+        Noise {
+            slot: 2,
+            kind: Kind::Step,
+            pos: start + behind * 240.0,
+            volume: 1.0,
+        },
+        now,
+    );
+    let mut checked = false;
+    for _ in 0..50 {
+        let a = run_balcony(&mut brain, &mut bot, &[], &mut now, 1);
+        checked |= angle_diff(a.angles.y, yaw.to_degrees() + 180.0).abs() < 25.0;
+        assert_eq!(a.buttons & (combat::IN_ATTACK | combat::IN_ATTACK2), 0);
+    }
+    assert!(checked && bot.pos.distance(start) < 10.0);
+}
+
+#[test]
 fn reverse_goal_turns_smoothly_at_100hz() {
     let mut brain = Brain::default();
     let mut now = 50.0;

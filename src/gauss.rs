@@ -42,6 +42,8 @@ pub struct Shot {
 
 #[derive(Clone, Copy, Debug)]
 struct Observation {
+    /// Owner slot; 0 for visual observations, the player slot for sound.
+    slot: i32,
     point: Vec3,
     velocity: Vec3,
     seen_at: f32,
@@ -51,6 +53,8 @@ struct Observation {
 pub struct Gauss {
     /// Last visible observation per target id.
     targets: std::collections::HashMap<i32, Observation>,
+    /// Last heard contact; used only by `plan_audio`, never mixed with vision.
+    sound: Option<Observation>,
     /// Remembered hit points: (target, point, time).
     hit_memory: Vec<(i32, Vec3, f32)>,
     /// The last shot this module planned, for confirm_hit attribution.
@@ -63,11 +67,22 @@ impl Gauss {
         self.targets.insert(
             target,
             Observation {
+                slot: 0,
                 point,
                 velocity,
                 seen_at: now,
             },
         );
+    }
+
+    /// Record a heard contact (audio track; feeds `plan_audio` only).
+    pub fn observe_sound(&mut self, slot: i32, pos: Vec3, velocity: Vec3, now: f32) {
+        self.sound = Some(Observation {
+            slot,
+            point: pos,
+            velocity,
+            seen_at: now,
+        });
     }
 
     /// Plan a gauss shot from `eye`, releasing the charge `remaining_charge`
@@ -87,7 +102,31 @@ impl Gauss {
             .max_by(|a, b| a.1.seen_at.total_cmp(&b.1.seen_at))
             .map(|(id, o)| (*id, *o))?;
         let (target_id, obs) = best;
+        self.plan_from(target_id, obs, eye, now, remaining_charge, geo)
+    }
 
+    /// Plan using only the last heard contact. Returns `None` when the sound
+    /// track is stale or no penetrable-wall / direct plan validates.
+    pub fn plan_audio(
+        &mut self,
+        eye: Vec3,
+        now: f32,
+        remaining_charge: f32,
+        geo: &impl Geometry,
+    ) -> Option<Shot> {
+        let obs = self.sound.filter(|o| now - o.seen_at <= MAX_MEMORY_SECS)?;
+        self.plan_from(obs.slot, obs, eye, now, remaining_charge, geo)
+    }
+
+    fn plan_from(
+        &mut self,
+        target_id: i32,
+        obs: Observation,
+        eye: Vec3,
+        now: f32,
+        remaining_charge: f32,
+        geo: &impl Geometry,
+    ) -> Option<Shot> {
         let age = now - obs.seen_at;
         let time_conf = 1.0 - age / MAX_MEMORY_SECS;
 
@@ -103,7 +142,7 @@ impl Gauss {
         if dir == Vec3::ZERO {
             return None;
         }
-        let fwd = geo.trace(eye, to);
+        let fwd = geo.trace(eye, predicted);
         if fwd.start_solid || fwd.all_solid {
             return None; // we are inside geometry
         }
@@ -221,6 +260,7 @@ impl Gauss {
     /// Forget everything (target died, round reset, ...).
     pub fn clear(&mut self) {
         self.targets.clear();
+        self.sound = None;
         self.hit_memory.clear();
         self.last_shot = None;
     }
@@ -328,6 +368,76 @@ mod tests {
         fn hazardous(&self, _point: Vec3) -> bool {
             false
         }
+    }
+
+    /// Nonzero eye regression: the old code traced `eye -> predicted - eye`
+    /// (a displacement), so an off-origin eye planned against the wrong ray.
+    #[test]
+    fn plan_traces_to_world_endpoint_not_displacement() {
+        let mut g = Gauss::default();
+        g.observe(1, Vec3::new(400.0, 300.0, 0.0), Vec3::ZERO, 10.0);
+        let geo = FakeWorld {
+            walls: vec![(
+                Vec3::new(220.0, 250.0, -50.0),
+                Vec3::new(226.0, 350.0, 50.0),
+                0,
+            )],
+        };
+        let shot = g
+            .plan(Vec3::new(100.0, 300.0, 0.0), 10.0, 0.0, &geo)
+            .expect("wallbang from an offset eye");
+        assert!(shot.through_wall);
+    }
+
+    #[test]
+    fn audio_wallbang_through_thin_wall() {
+        let mut g = Gauss::default();
+        g.observe_sound(
+            3,
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(0.0, 200.0, 0.0),
+            10.0,
+        );
+        let geo = FakeWorld {
+            walls: vec![(
+                Vec3::new(200.0, -50.0, -50.0),
+                Vec3::new(206.0, 50.0, 50.0),
+                0,
+            )],
+        };
+        let shot = g
+            .plan_audio(Vec3::ZERO, 10.0, 0.5, &geo)
+            .expect("audio wallbang");
+        assert!(shot.through_wall);
+        // Velocity extrapolated toward the charge release.
+        let expected_y = 200.0 * VELOCITY_TAU * (1.0 - (-0.5 / VELOCITY_TAU).exp());
+        assert!((shot.aim.y - expected_y).abs() < 0.1, "y = {}", shot.aim.y);
+    }
+
+    #[test]
+    fn audio_plan_refused_when_stale_or_thick_wall() {
+        let mut g = Gauss::default();
+        g.observe_sound(3, Vec3::new(600.0, 0.0, 0.0), Vec3::ZERO, 10.0);
+        let thick = FakeWorld {
+            walls: vec![(
+                Vec3::new(200.0, -50.0, -50.0),
+                Vec3::new(300.0, 50.0, 50.0),
+                0,
+            )],
+        };
+        assert!(g.plan_audio(Vec3::ZERO, 10.0, 0.0, &thick).is_none());
+        assert!(
+            g.plan_audio(Vec3::ZERO, 10.0 + MAX_MEMORY_SECS + 0.1, 0.0, &thick)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn audio_plan_ignores_visual_targets() {
+        let mut g = Gauss::default();
+        g.observe(1, Vec3::new(400.0, 0.0, 0.0), Vec3::ZERO, 10.0);
+        let geo = FakeWorld::default();
+        assert!(g.plan_audio(Vec3::ZERO, 10.0, 0.0, &geo).is_none());
     }
 
     #[test]

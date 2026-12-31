@@ -15,6 +15,9 @@ pub struct Trace {
 
 pub trait Geometry {
     fn trace(&self, from: Vec3, to: Vec3) -> Trace;
+    fn sound_trace(&self, from: Vec3, to: Vec3) -> Trace {
+        self.trace(from, to)
+    }
     fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace;
     fn hazardous(&self, point: Vec3) -> bool;
 }
@@ -39,6 +42,7 @@ pub struct Player {
     pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    pub zoomed: bool,
     pub health: f32,
     pub armor: f32,
     pub weapons: u32,

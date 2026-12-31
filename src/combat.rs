@@ -10,7 +10,9 @@
 //! The module never reads invisible coordinates: enemies are engaged only
 //! while `Input::target` is `Some` (the vision layer fills it only when the
 //! enemy is actually visible); wallbang planning is delegated to
-//! `crate::gauss::Gauss`.
+//! `crate::gauss::Gauss`. A fresh, repeated, moving heard track
+//! (`Input::heard`) can additionally drive a charged gauss wallbang through
+//! a validated penetrable wall; it never injects a target for other weapons.
 //!
 //! Aim is a substepped spring-damper over view angles: skill sets the top
 //! speed, acceleration limit and damping (low skill swings fast, overshoots
@@ -21,6 +23,7 @@ use glam::Vec2;
 use glam::Vec3;
 
 use crate::gauss::Gauss;
+use crate::hearing::Kind;
 use crate::world::{Geometry, Profile};
 
 // GoldSrc client button flags.
@@ -52,6 +55,29 @@ const GAUSS_TAP_INTERVAL: f32 = 0.25;
 const WALLBANG_CONFIDENCE: f32 = 0.5;
 /// Long direct gauss ranges are worth spinning up for.
 const GAUSS_SNIP_RANGE: f32 = 600.0;
+/// A heard track older than this is stale: never fire on it.
+const SOUND_TTL: f32 = 1.0;
+/// Maximum gap between audible events still linked into one track.
+const SOUND_LINK_SECS: f32 = 1.5;
+/// Implied speed below this is not usable motion for a sound track.
+const SOUND_MIN_SPEED: f32 = 40.0;
+/// Crossbow: zoom in at least this far out.
+const CROSSBOW_SCOPE_RANGE: f32 = 400.0;
+/// After the zoomed FOV is applied, wait this long before the shot.
+const SCOPE_SETTLE: f32 = 0.35;
+/// Minimum spacing between scope toggle pulses (no toggle spam).
+const SCOPE_PULSE_COOLDOWN: f32 = 1.0;
+
+/// Fused audible contacts of a single slot: repeated, confident, moving
+/// events only. Never a visual memory substitute.
+#[derive(Clone, Copy, Debug)]
+struct SoundTrack {
+    slot: i32,
+    pos: Vec3,
+    velocity: Vec3,
+    at: f32,
+    events: u32,
+}
 
 /// Enemy snapshot; only produced by the vision layer when actually visible.
 #[derive(Clone, Copy, Debug)]
@@ -103,6 +129,11 @@ pub struct Input<'a> {
     pub ammo: &'a [Ammo],
     /// Some enemy only while it is visible.
     pub target: Option<Target>,
+    /// Last heard sound contact, if any. Drives only the gauss audio
+    /// wallbang; it never injects a target for any other weapon.
+    pub heard: Option<crate::hearing::Contact>,
+    /// True while the crossbow scope zoom is actually applied (zoomed FOV).
+    pub zoomed: bool,
 }
 
 /// Combat output for one tick.
@@ -113,6 +144,8 @@ pub struct Attack {
     pub selection: Option<&'static str>,
     /// Desired view angles in degrees (pitch, yaw) for RunPlayerMove.
     pub angles: Vec2,
+    /// True while combat is actively aiming from an audio plan.
+    pub tracking_sound: bool,
 }
 
 impl Default for Attack {
@@ -121,6 +154,7 @@ impl Default for Attack {
             buttons: 0,
             selection: None,
             angles: Vec2::ZERO,
+            tracking_sound: false,
         }
     }
 }
@@ -342,6 +376,13 @@ pub struct Combat {
     satchel: Option<(Vec3, f32)>,
     /// Placing a tripmine: wall point to face while placing.
     trapping: Option<Vec3>,
+    /// Fused audible contacts of one slot (repeated moving events only).
+    sound: Option<SoundTrack>,
+    /// Crossbow zoom actually applied (zoomed FOV) and since when.
+    zoomed: bool,
+    zoomed_at: f32,
+    /// Last scope toggle pulse; keeps the zoom a single pulse.
+    scope_pulse_at: f32,
 }
 
 impl Default for Combat {
@@ -366,6 +407,10 @@ impl Default for Combat {
             next_trap_at: f32::NEG_INFINITY,
             satchel: None,
             trapping: None,
+            sound: None,
+            zoomed: false,
+            zoomed_at: f32::NEG_INFINITY,
+            scope_pulse_at: f32::NEG_INFINITY,
         }
     }
 }
@@ -404,6 +449,7 @@ impl Combat {
         let order: &[&'static str] = if dist < 400.0 {
             &[
                 "weapon_shotgun",
+                "weapon_crossbow",
                 "weapon_9mmAR",
                 "weapon_9mmhandgun",
                 "weapon_crowbar",
@@ -411,6 +457,7 @@ impl Combat {
         } else if dist < 800.0 {
             &[
                 "weapon_357",
+                "weapon_crossbow",
                 "weapon_9mmAR",
                 "weapon_egon",
                 "weapon_9mmhandgun",
@@ -465,6 +512,41 @@ impl Combat {
             self.aim = input.angles;
             self.aim_valid = true;
         }
+
+        // ---- audible events: separate sound track, never visual memory ----
+        if let Some(ct) = input.heard {
+            if ct.confident && !matches!(ct.kind, Kind::Damage) {
+                let linked = self
+                    .sound
+                    .as_ref()
+                    .is_some_and(|s| s.slot == ct.slot && ct.at - s.at <= SOUND_LINK_SECS);
+                if linked {
+                    let s = self.sound.as_mut().unwrap();
+                    if ct.at > s.at {
+                        s.pos = ct.pos;
+                        s.velocity = ct.velocity;
+                        s.at = ct.at;
+                        s.events = s.events.saturating_add(1);
+                    }
+                } else {
+                    self.sound = Some(SoundTrack {
+                        slot: ct.slot,
+                        pos: ct.pos,
+                        velocity: ct.velocity,
+                        at: ct.at,
+                        events: 1,
+                    });
+                }
+            }
+        }
+        if self.sound.is_some_and(|s| input.now - s.at > SOUND_TTL) {
+            self.sound = None;
+        }
+        // Crossbow zoom state: when the engine actually applied the zoom.
+        if input.zoomed && !self.zoomed {
+            self.zoomed_at = input.now;
+        }
+        self.zoomed = input.zoomed;
 
         // ---- target memory (visible frames only) ----
         let mut new_target = false;
@@ -522,15 +604,63 @@ impl Combat {
             self.fire_ok_at = self.fire_ok_at.max(input.now + RELOAD_TIME);
         }
 
-        if self.charge > 0.0 && !engaged {
+        // ---- crossbow scope discipline ----
+        // Medium/long range: zoom in with a single IN_ATTACK2 pulse, wait
+        // for the actual zoomed FOV plus a settle delay, then fire the
+        // hitscan without lead. Close defense stays unscoped with bolt lead.
+        let scoped = desired == "weapon_crossbow"
+            && input.weapon == "weapon_crossbow"
+            && input.zoomed
+            && input.now >= self.zoomed_at + SCOPE_SETTLE;
+        if desired == "weapon_crossbow" && input.weapon == "weapon_crossbow" {
+            let want_zoom = visible && dist >= CROSSBOW_SCOPE_RANGE && !input.zoomed;
+            let want_unzoom = input.zoomed && !visible;
+            if (want_zoom || want_unzoom) && input.now >= self.scope_pulse_at + SCOPE_PULSE_COOLDOWN
+            {
+                atk.buttons |= IN_ATTACK2;
+                self.scope_pulse_at = input.now;
+            }
+        }
+
+        // Sound-only engagement: a fresh repeated moving heard track with the
+        // gauss in hand earns a charged wallbang; visible targets always
+        // outrank it and it never touches the visual memory above.
+        let sound_strong = self.sound_strong(input.now);
+        let sound_engaged = !engaged
+            && input.target.is_none()
+            && self.seen_entity.is_none()
+            && sound_strong
+            && desired == "weapon_gauss"
+            && input.cells >= GAUSS_MIN_CELLS;
+
+        if self.charge > 0.0 && !engaged && !sound_engaged {
             // Memory expired with the charge still spun up: the only safe
             // cancel is a weapon switch (a switch cancels it in game).
             self.charge = 0.0;
             atk.selection = Some(self.fallback(&input, dist));
             self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
         }
-        if !engaged {
+        if !engaged && !sound_engaged {
             atk.angles = self.aim;
+            return atk;
+        }
+        if sound_engaged {
+            let s = self.sound.unwrap();
+            self.gauss.observe_sound(s.slot, s.pos, s.velocity, s.at);
+            // Extrapolate the heard velocity to the charge release.
+            let horizon = ((GAUSS_WALL_CHARGE - self.charge) / GAUSS_SPIN_RATE).max(0.0);
+            let aplan = self.gauss.plan_audio(input.eye, input.now, horizon, geo);
+            let aim_point = aplan.as_ref().map_or(s.pos, |sh| sh.aim);
+            let desired_angles = angles_from_dir(aim_point - input.eye);
+            let dp = angle_delta(self.aim.x, desired_angles.x);
+            let dy = angle_delta(self.aim.y, desired_angles.y);
+            let err = (dp * dp + dy * dy).sqrt();
+            self.track(desired_angles, profile, dt);
+            atk.angles = self.aim;
+            let tolerance = ((4.0 - profile.aim as f32 * 0.25).max(1.0) * 2.0 / 3.0).max(0.5);
+            if active && !needs_reload && input.now >= self.fire_ok_at {
+                self.sound_step(&input, dt, err, tolerance, aplan, &mut atk);
+            }
             return atk;
         }
 
@@ -552,7 +682,7 @@ impl Combat {
             Some(point) if desired == "weapon_tripmine" => point,
             _ => match plan.as_ref() {
                 Some(shot) if desired == "weapon_gauss" => shot.aim,
-                _ => self.aim_point(desired, dist, input.eye, input.velocity),
+                _ => self.aim_point(desired, dist, input.eye, input.velocity, scoped),
             },
         };
         let desired_angles = angles_from_dir(aim_point - input.eye);
@@ -594,6 +724,11 @@ impl Combat {
             && !needs_reload
             && mag.map_or(true, |a| a.clip != 0 || a.clip < 0);
 
+        // Scoped crossbow: only release after the zoom applied and settled;
+        // waiting (or the zoom pulse itself) never fires the bolt.
+        if desired == "weapon_crossbow" && dist >= CROSSBOW_SCOPE_RANGE && !scoped {
+            return atk;
+        }
         if desired == "weapon_gauss" {
             self.gauss_step(
                 &input, dt, dist, err, tolerance, can_fire, visible, plan, &mut atk,
@@ -704,6 +839,11 @@ impl Combat {
         }
 
         if input.target.is_none() {
+            // A strong sound track with the gauss available: pull the gauss
+            // for a possible charged wallbang.
+            if self.sound_strong(input.now) && input.has_gauss && input.cells >= GAUSS_MIN_CELLS {
+                return "weapon_gauss";
+            }
             // Keep the gun that is already in hand while nothing is visible;
             // only swap when it can no longer fire at all.
             let keep = match input.weapon {
@@ -746,12 +886,20 @@ impl Combat {
         self.select(input, dist)
     }
 
+    /// True while the fused sound track is fresh, repeated and moving.
+    fn sound_strong(&self, now: f32) -> bool {
+        self.sound.as_ref().is_some_and(|s| {
+            s.events >= 2 && now - s.at <= SOUND_TTL && s.velocity.length() >= SOUND_MIN_SPEED
+        })
+    }
+
     /// Aim point for the weapon about to fire.
-    fn aim_point(&self, desired: &str, dist: f32, eye: Vec3, own_vel: Vec3) -> Vec3 {
+    fn aim_point(&self, desired: &str, dist: f32, eye: Vec3, own_vel: Vec3, scoped: bool) -> Vec3 {
         let w = wpn(desired).copied().unwrap_or(WEAPONS[1]);
-        let mut point = if w.lead_speed > 0.0 {
+        let mut point = if w.lead_speed > 0.0 && !scoped {
             // Lead moving targets for projectiles (crossbow, RPG, hornets),
-            // relative to the shooter's own motion.
+            // relative to the shooter's own motion. The scoped crossbow is
+            // hitscan: no lead.
             lead(
                 eye,
                 self.seen_origin,
@@ -766,6 +914,57 @@ impl Combat {
             point.z += dist * w.arc;
         }
         point
+    }
+
+    /// Trigger logic for the sound-only gauss engagement. Fires only on a
+    /// confident through-wall plan; single, stale, or unpenetrable tracks
+    /// are aimed at but never shot.
+    fn sound_step(
+        &mut self,
+        input: &Input,
+        dt: f32,
+        err: f32,
+        tolerance: f32,
+        aplan: Option<crate::gauss::Shot>,
+        atk: &mut Attack,
+    ) {
+        atk.tracking_sound = true;
+        let good = aplan
+            .as_ref()
+            .is_some_and(|s| s.through_wall && s.confidence >= WALLBANG_CONFIDENCE);
+        if self.charge > 0.0 {
+            if !good {
+                // Track died / wall became impenetrable mid-spin: cancel by
+                // switching (a switch cancels the charge in game).
+                self.charge = 0.0;
+                atk.selection = Some(self.fallback(input, 0.0));
+                self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+                return;
+            }
+            let need = GAUSS_WALL_CHARGE
+                .min((input.cells - 2.0).max(0.0))
+                .max(2.0)
+                .min(GAUSS_SAFE_CHARGE);
+            if self.charge < need {
+                // Hold through the whole spin-up: aim error must not cancel it.
+                self.charge = (self.charge + GAUSS_SPIN_RATE * dt).min(GAUSS_SAFE_CHARGE);
+                atk.buttons |= IN_ATTACK2;
+            } else if err <= tolerance {
+                // Release: fully charged and aimed; the beam goes through.
+                self.charge = 0.0;
+                self.last_shot_at = input.now;
+            } else {
+                // Fully charged, still swinging onto the track: keep holding.
+                atk.buttons |= IN_ATTACK2;
+            }
+            return;
+        }
+        if !good || err > tolerance {
+            return; // never fire blind, and only spin up once aimed
+        }
+        self.charge = GAUSS_SPIN_RATE * 0.016;
+        atk.buttons |= IN_ATTACK2;
+        self.last_shot_at = input.now;
     }
 
     /// Button pattern for one conventional shot, honoring secondary modes.
@@ -906,8 +1105,10 @@ mod tests {
     /// A thin solid slab crossing the x axis between x=300 and x=320
     /// (entry plane at 300, exit at 320), enough for gauss penetration.
     struct Wall;
-    fn wall_trace(from: Vec3, to: Vec3) -> Trace {
-        let solid = |x: f32| (300.0..=320.0).contains(&x);
+    /// A thick slab the gauss cannot penetrate.
+    struct Thick;
+    fn wall_trace(from: Vec3, to: Vec3, enter: f32, exit: f32) -> Trace {
+        let solid = |x: f32| (enter..=exit).contains(&x);
         if solid(from.x) {
             return Trace {
                 fraction: 0.0,
@@ -918,12 +1119,12 @@ mod tests {
                 hit: 0,
             };
         }
-        let (enter, _exit, dir) = if to.x > from.x {
-            (300.0, 320.0, 1.0)
+        let (lo, _hi, dir) = if to.x > from.x {
+            (enter, exit, 1.0)
         } else {
-            (320.0, 300.0, -1.0)
+            (exit, enter, -1.0)
         };
-        let crossing = (from.x - enter) * dir < 0.0 && (to.x - enter) * dir >= 0.0;
+        let crossing = (from.x - lo) * dir < 0.0 && (to.x - lo) * dir >= 0.0;
         if !crossing {
             return Trace {
                 fraction: 1.0,
@@ -934,7 +1135,7 @@ mod tests {
                 hit: -1,
             };
         }
-        let t = (enter - from.x) / (to.x - from.x);
+        let t = (lo - from.x) / (to.x - from.x);
         let normal = if dir > 0.0 { Vec3::NEG_X } else { Vec3::X };
         Trace {
             fraction: t,
@@ -947,7 +1148,18 @@ mod tests {
     }
     impl Geometry for Wall {
         fn trace(&self, from: Vec3, to: Vec3) -> Trace {
-            wall_trace(from, to)
+            wall_trace(from, to, 300.0, 320.0)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.trace(from, to)
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+    impl Geometry for Thick {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            wall_trace(from, to, 280.0, 420.0)
         }
         fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
             self.trace(from, to)
@@ -1012,6 +1224,325 @@ mod tests {
             has_gauss: true,
             ammo,
             target,
+            heard: None,
+            zoomed: false,
+        }
+    }
+
+    fn heard_contact(
+        slot: i32,
+        pos: Vec3,
+        vel: Vec3,
+        at: f32,
+        kind: Kind,
+    ) -> crate::hearing::Contact {
+        crate::hearing::Contact {
+            slot,
+            pos,
+            velocity: vel,
+            kind,
+            at,
+            confident: true,
+        }
+    }
+
+    #[test]
+    fn heard_enemy_gets_charged_wallbang_with_tracking_sound() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut held = 0usize;
+        let mut released = false;
+        let mut tracked = false;
+        for i in 0..300 {
+            now += 0.016;
+            // A running enemy heard through the wall every ~0.3 s.
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, (now - 10.0) * 250.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Wall);
+            if atk.tracking_sound {
+                tracked = true;
+            }
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+            } else if held > 0 {
+                released = true;
+                assert_eq!(atk.buttons & IN_ATTACK, 0, "release carries no buttons");
+                break;
+            }
+        }
+        assert!(
+            tracked,
+            "must signal tracking_sound while aiming audio plan"
+        );
+        assert!(held >= 2, "charge must hold secondary fire, held={held}");
+        assert!(released, "charged beam must release");
+    }
+
+    #[test]
+    fn single_heard_event_never_fires() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut inp = input(10.0, 0.0, None, &TEST_AMMO);
+        inp.heard = Some(heard_contact(
+            3,
+            Vec3::new(1000.0, 0.0, 0.0),
+            Vec3::new(0.0, 250.0, 0.0),
+            10.0,
+            Kind::Step,
+        ));
+        let atk = c.step(inp, &p, &Wall);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        // No follow-up contact: still a single event, never a shot.
+        for tick in 1..30 {
+            let mut same = input(10.0 + tick as f32 * 0.01, 0.0, None, &TEST_AMMO);
+            same.heard = Some(heard_contact(
+                3,
+                Vec3::X * 1000.0,
+                Vec3::Y * 250.0,
+                10.0,
+                Kind::Step,
+            ));
+            assert_eq!(
+                c.step(same, &p, &Wall).buttons & (IN_ATTACK | IN_ATTACK2),
+                0
+            );
+        }
+        let atk = c.step(input(10.3, 0.0, None, &TEST_AMMO), &p, &Wall);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+    }
+
+    #[test]
+    fn damage_only_and_stale_tracks_never_fire() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        // Repeated confident Damage contacts: pain is not a firing track.
+        for i in 0..3 {
+            let now = 10.0 + i as f32 * 0.3;
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = Some(heard_contact(
+                4,
+                Vec3::new(1000.0, 0.0, 0.0),
+                Vec3::new(0.0, 250.0, 0.0),
+                now,
+                Kind::Damage,
+            ));
+            let atk = c.step(inp, &p, &Wall);
+            assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        }
+        // Stale track: no new sounds after 10.6, nothing fires at 12.0.
+        let atk = c.step(input(12.0, 0.0, None, &TEST_AMMO), &p, &Wall);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+    }
+
+    #[test]
+    fn thick_wall_track_aims_but_never_fires() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut aimed = false;
+        for i in 0..40 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, (now - 10.0) * 250.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Thick);
+            aimed |= atk.tracking_sound;
+            assert_eq!(
+                atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                0,
+                "a thick wall is never penetrated blind"
+            );
+        }
+        assert!(aimed, "audio track still steers the aim");
+    }
+
+    #[test]
+    fn heard_track_does_not_fire_conventional_weapons() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        for i in 0..40 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.has_gauss = false;
+            inp.cells = 0.0;
+            inp.weapon = "weapon_357";
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Wall);
+            assert_eq!(
+                atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                0,
+                "no weapon but the gauss reacts to sound"
+            );
+            assert!(!atk.tracking_sound);
+        }
+    }
+
+    #[test]
+    fn crossbow_zooms_once_then_fires_scoped_without_lead() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let ammo = [Ammo {
+            classname: "weapon_crossbow",
+            clip: 1,
+            reserve: 10,
+            secondary: 0,
+        }];
+        let mk = |now: f32, zoomed: bool, c: &mut Combat| {
+            let mut inp = input(now, 0.0, Some(enemy(600.0, 1)), &ammo);
+            inp.weapon = "weapon_crossbow";
+            inp.has_gauss = false;
+            inp.cells = 0.0;
+            inp.zoomed = zoomed;
+            inp.target.as_mut().unwrap().velocity = Vec3::new(0.0, 300.0, 0.0);
+            c.step(inp, &p, &Clear)
+        };
+        let a = mk(10.0, false, &mut c);
+        assert_eq!(a.buttons, IN_ATTACK2, "single zoom pulse at mid range");
+        // Pulse eaten: no toggle spam inside the cooldown.
+        let b = mk(10.05, false, &mut c);
+        assert_eq!(b.buttons & IN_ATTACK2, 0);
+        assert_eq!(b.buttons & IN_ATTACK, 0, "no bolt before the zoom applies");
+        // Zoom applied: settle delay before the hitscan.
+        let s = mk(10.1, true, &mut c);
+        assert_eq!(s.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        let d = (1..=100)
+            .find_map(|tick| {
+                let now = 10.1 + tick as f32 * 0.01;
+                let atk = mk(now, true, &mut c);
+                if now < 10.45 {
+                    assert_eq!(atk.buttons & IN_ATTACK, 0);
+                }
+                (atk.buttons & IN_ATTACK != 0).then_some(atk)
+            })
+            .expect("scoped shot after settling");
+        assert_eq!(d.buttons & IN_ATTACK, IN_ATTACK, "scoped hitscan fires");
+        assert!(
+            d.angles.y.abs() < 1.0,
+            "scoped crossbow needs no lead, yaw={}",
+            d.angles.y
+        );
+    }
+
+    #[test]
+    fn crossbow_close_defense_leads_unscoped() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let ammo = [Ammo {
+            classname: "weapon_crossbow",
+            clip: 1,
+            reserve: 10,
+            secondary: 0,
+        }];
+        let mut fired = false;
+        let mut pulsed = false;
+        let mut last_yaw = 0.0f32;
+        let mut now = 10.0;
+        for _ in 0..40 {
+            now += 0.05;
+            let mut inp = input(now, 0.0, Some(enemy(200.0, 1)), &ammo);
+            inp.weapon = "weapon_crossbow";
+            inp.has_gauss = false;
+            inp.cells = 0.0;
+            inp.target.as_mut().unwrap().velocity = Vec3::new(0.0, 300.0, 0.0);
+            let atk = c.step(inp, &p, &Clear);
+            if atk.buttons & IN_ATTACK2 != 0 {
+                pulsed = true;
+            }
+            if atk.buttons & IN_ATTACK != 0 {
+                fired = true;
+                last_yaw = atk.angles.y;
+                break;
+            }
+        }
+        assert!(fired, "close range fires the bolt unscoped");
+        assert!(!pulsed, "no scope pulse in close defense");
+        assert!(
+            last_yaw > 0.5,
+            "unscoped bolt leads the mover, yaw={last_yaw}"
+        );
+    }
+
+    #[test]
+    fn crossbow_unzooms_after_combat() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let ammo = [Ammo {
+            classname: "weapon_crossbow",
+            clip: 1,
+            reserve: 10,
+            secondary: 0,
+        }];
+        let mut inp = input(10.0, 0.0, None, &ammo);
+        inp.weapon = "weapon_crossbow";
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.zoomed = true;
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.buttons, IN_ATTACK2, "zoom back out after combat");
+        // Single pulse: no toggle spam.
+        let mut inp = input(10.05, 0.0, None, &ammo);
+        inp.weapon = "weapon_crossbow";
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.zoomed = true;
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.buttons & IN_ATTACK2, 0);
+    }
+
+    #[test]
+    fn visible_target_outranks_heard_track() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        for i in 0..40 {
+            now += 0.016;
+            let ct = (i % 19 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, 0.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Clear);
+            // The visible enemy gets the ordinary instant gauss treatment;
+            // the heard slot must not spawn a wallbang charge.
+            assert!(
+                atk.buttons & IN_ATTACK2 == 0,
+                "visible priority: no audio charge while the enemy is visible"
+            );
+            assert!(!atk.tracking_sound);
         }
     }
 

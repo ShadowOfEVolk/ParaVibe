@@ -61,6 +61,25 @@ const OVERLOOK_PROBE: f32 = 1.0;
 /// Watch targets alternate on this period during a perch hold.
 const WATCH_SWING: f32 = 4.0;
 
+/// Confinement detection samples the position at most this often.
+const SAMPLE_EVERY: f32 = 0.5;
+/// Observation gap that restarts the sample window: local time must be
+/// continuously observed, not bridged across silence.
+const SAMPLE_GAP: f32 = 2.0;
+/// A local sample window must span at least this long before "stuck in one
+/// room" may be judged (never a single short hold or one return).
+const CONFINEMENT_TIME: f32 = 20.0;
+/// All samples within this radius of the window centroid count as one room.
+const ROOM_RADIUS: f32 = 700.0;
+/// A detected room loop commits to rotating elsewhere for at least this long.
+const ROTATE_COMMIT: f32 = 20.0;
+/// After the committed rotate, being back near the loop room is still
+/// blocked for this long (no bounce-back right after exit).
+const ROTATE_REENTRY: f32 = 15.0;
+/// A gauss this dry makes its ammo an urgent gear need that interrupts
+/// holds and rotates.
+const GAUSS_DRY: i32 = 4;
+
 /// A committed item trip gets this long beyond the commit window to produce
 /// any gain (health / armor / ammo / gear) before the item is banned.
 const TRIP_GRACE: f32 = 8.0;
@@ -211,6 +230,15 @@ pub struct Strategy {
     next_probe: f32,
     /// (perch, until): a just-left perch that must not be re-camped yet.
     recamp: Option<(Vec3, f32)>,
+    /// Sliding window of position samples for loop / confinement detection.
+    samples: Vec<(f32, Vec3)>,
+    /// Earliest time the next position sample may be taken.
+    next_sample: f32,
+    /// Time of the last taken sample (for gap detection).
+    last_sample: f32,
+    /// Timed committed rotate out of a confined room:
+    /// (room center, suppress until, re-entry block until).
+    rotate: Option<(Vec3, f32, f32)>,
     /// Learning of firing/ambush sites from observed fights.
     pub(crate) experience: Experience,
 }
@@ -283,6 +311,12 @@ impl Strategy {
         // the item is unavailable (spent charger, blocked spot): exclude it
         // for a while so we don't re-commit to it every commit window.
         self.observe_trip(me, now);
+
+        // Expire a finished rotate, then keep sampling for room loops.
+        if self.rotate.is_some_and(|(_, _, reentry)| now >= reentry) {
+            self.rotate = None;
+        }
+        self.observe_confinement(me.pos, now);
 
         // A perch hold is bounded: once its window runs out it ends — with
         // a recamp cooldown when we actually held the spot, so the bot
@@ -430,6 +464,22 @@ impl Strategy {
             });
         }
 
+        // A committed rotate beats every non-urgent local pull: ordinary
+        // loot, held overlooks and stale searches in the loop room are
+        // ignored so the bot actually leaves instead of being magnetized
+        // back. Emergencies (visible combat, urgent heal, urgent gear) and
+        // genuinely fresh contacts elsewhere still interrupt.
+        if self.rotating(me.pos, now) {
+            let center = self.rotate.map_or(Vec3::ZERO, |(c, _, _)| c);
+            for slot in &mut cands {
+                if let Some(c) = slot {
+                    if !c.urgent && c.dest.distance(center) < ROOM_RADIUS {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+
         // Pick the best; apply hysteresis toward the current purpose while
         // the commit window lasts, unless the winner is an emergency.
         let best = cands
@@ -474,6 +524,54 @@ impl Strategy {
             None
         };
         Some(dest)
+    }
+
+    /// Sliding-window position sampling: judge "circling the same room" only
+    /// from a bounded window of history (a full `CONFINEMENT_TIME` of samples
+    /// all clustered around one center), never from a single short hold or
+    /// one return. On detection, commit to a timed rotate; lingering (or
+    /// bouncing back) near the room afterwards keeps the block alive.
+    fn observe_confinement(&mut self, pos: Vec3, now: f32) {
+        if now >= self.next_sample {
+            // A long gap in observations restarts the window.
+            if now - self.last_sample > SAMPLE_GAP {
+                self.samples.clear();
+            }
+            self.last_sample = now;
+            self.next_sample = now + SAMPLE_EVERY;
+            self.samples.push((now, pos));
+        }
+        // Keep one sample just past the cutoff so a full window stays
+        // detectable at drive cadences that never land on the boundary.
+        self.samples
+            .retain(|(t, _)| now - t < CONFINEMENT_TIME + SAMPLE_EVERY);
+        let n = self.samples.len() as f32;
+        if n < 2.0 {
+            return;
+        }
+        let (t0, _) = self.samples[0];
+        if now - t0 < CONFINEMENT_TIME {
+            return;
+        }
+        let center = self.samples.iter().fold(Vec3::ZERO, |acc, (_, p)| acc + *p) / n;
+        let spread = self
+            .samples
+            .iter()
+            .map(|(_, p)| p.distance(center))
+            .fold(0.0_f32, f32::max);
+        if spread < ROOM_RADIUS && self.rotate.is_none() {
+            let until = now + ROTATE_COMMIT;
+            self.rotate = Some((center, until, until + ROTATE_REENTRY));
+        }
+    }
+
+    /// True while a committed rotate is in force for `pos`: through the
+    /// rotate window, and afterwards while the bot is back near the loop
+    /// room within the re-entry cooldown.
+    fn rotating(&self, pos: Vec3, now: f32) -> bool {
+        self.rotate.is_some_and(|(c, until, reentry)| {
+            now < until || (now < reentry && pos.distance(c) < ROOM_RADIUS)
+        })
     }
 
     /// Exploration fallback: nothing worth doing, release the goal.
@@ -681,12 +779,17 @@ impl Strategy {
         }
         let (score, it, heal, _) = best?;
         let intent = if heal { "heal" } else { "fetch" };
+        // Urgent gear: a dry gauss needs its ammo now, like an urgent heal.
+        let urgent = (heal && me.health < health_seek_threshold(profile))
+            || (it.classname == "ammo_gaussclip"
+                && gauss_owned(me)
+                && me.ammo[GAUSS_AMMO_SLOT] <= GAUSS_DRY);
         Some(Cand {
             score,
             purpose: Purpose::Item(it.id),
             dest: it.pos,
             intent,
-            urgent: heal && me.health < health_seek_threshold(profile),
+            urgent,
         })
     }
 }
@@ -1703,5 +1806,190 @@ mod tests {
             away.pos,
             "another good overlook may be held"
         );
+    }
+
+    /// Park the bot at one spot over `[from, to]` so the bounded sample
+    /// window fills while every position stays local.
+    fn run_local(s: &mut Strategy, m: &Player, from: f32, to: f32, geo: &impl Geometry) {
+        let mut t = from;
+        while t <= to {
+            let _ = s.choose(m, None, None, &[], &profile(), t, geo);
+            t += 0.41;
+        }
+    }
+
+    #[test]
+    fn room_loop_of_repeated_perch_holds_triggers_committed_rotate() {
+        let mut s = Strategy::default();
+        let m = perch_bot();
+        // First visit holds the overlook (the normal bounded 8s perch).
+        assert_eq!(
+            s.choose(&m, None, None, &[], &profile(), 1.0, &PerchGeo)
+                .unwrap(),
+            m.pos
+        );
+        assert_eq!(s.intent(), "position");
+        run_local(&mut s, &m, 1.5, 45.0, &PerchGeo);
+        assert!(
+            s.rotate.is_some(),
+            "a room of repeated perch holds must be detected from sampled history"
+        );
+        // From detection on, every tick is a committed rotate: no new perch
+        // in the loop room, exploration fallback only.
+        let mut t = 25.0;
+        while t <= 45.0 {
+            assert!(
+                s.choose(&m, None, None, &[], &profile(), t, &PerchGeo)
+                    .is_none(),
+                "t={t}: the loop room must not re-magnetize during the rotate"
+            );
+            assert_eq!(s.intent(), "explore");
+            t += 0.41;
+        }
+    }
+
+    #[test]
+    fn committed_rotate_breaks_room_magnetism_until_reentry_cooldown_passes() {
+        let mut s = Strategy::default();
+        let mut m = perch_bot();
+        run_local(&mut s, &m, 1.0, 22.0, &open());
+        assert!(
+            s.rotate.is_some(),
+            "prolonged local confinement is detected"
+        );
+        let (_, until, reentry) = s.rotate.unwrap();
+        assert!(until > 21.0 && reentry > until);
+
+        // Far from the loop room the rotate does not strand the bot: a
+        // wanted battery in another district is taken.
+        m.pos = Vec3::new(2400.0, 0.0, 0.0);
+        m.armor = 20.0;
+        let far = [
+            item(40, "item_battery", Vec3::ZERO, true),
+            item(41, "item_battery", Vec3::new(3000.0, 0.0, 0.0), true),
+        ];
+        assert_eq!(
+            s.choose(&m, None, None, &far, &profile(), 22.0, &open())
+                .unwrap(),
+            Vec3::new(3000.0, 0.0, 0.0),
+            "the bot patrols to another district instead of the loop room"
+        );
+
+        // Back near the room within the re-entry block: its loot cannot pull.
+        m.pos = Vec3::new(50.0, 0.0, 0.0);
+        let home = [item(40, "item_battery", Vec3::ZERO, true)];
+        assert!(
+            s.choose(&m, None, None, &home, &profile(), 50.0, &open())
+                .is_none(),
+            "no bounce-back into the room right after the rotate"
+        );
+
+        // Cooldown over: the same spot is eligible again.
+        assert!(
+            s.choose(&m, None, None, &home, &profile(), reentry + 1.0, &open())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rotate_yields_to_real_threats_and_urgent_needs_only() {
+        let mut s = Strategy::default();
+        let mut m = perch_bot();
+        run_local(&mut s, &m, 100.0, 122.0, &open());
+        assert!(s.rotate.is_some());
+
+        // Urgent heal interrupts even inside the loop room.
+        m.health = 30.0;
+        let kit = [item(50, "item_healthkit", Vec3::new(150.0, 0.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&m, None, None, &kit, &profile(), 125.0, &open())
+                .unwrap(),
+            Vec3::new(150.0, 0.0, 0.0)
+        );
+        assert_eq!(s.intent(), "heal");
+
+        // Visible combat interrupts.
+        m.health = 100.0;
+        let e = enemy_at(Vec3::new(700.0, 0.0, 0.0));
+        let _ = s.choose(&m, Some(&e), None, &[], &profile(), 130.0, &open());
+        assert_eq!(s.purpose, Some(Purpose::Combat));
+        assert_ne!(s.intent(), "explore");
+
+        // Urgent gear (a dry gauss) interrupts even inside the loop room.
+        m.weapons = (1 << GAUSS_BIT) | (1 << 1);
+        m.ammo[GAUSS_AMMO_SLOT] = 0;
+        let clip = [item(51, "ammo_gaussclip", Vec3::new(200.0, 0.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&m, None, None, &clip, &profile(), 135.0, &open())
+                .unwrap(),
+            Vec3::new(200.0, 0.0, 0.0)
+        );
+
+        // A fresh contact elsewhere is followed.
+        m.ammo[GAUSS_AMMO_SLOT] = 50;
+        assert_eq!(
+            s.choose(
+                &m,
+                None,
+                Some(Vec3::new(2000.0, 500.0, 0.0)),
+                &[],
+                &profile(),
+                140.0,
+                &open()
+            )
+            .unwrap(),
+            Vec3::new(2000.0, 500.0, 0.0)
+        );
+        assert_eq!(s.intent(), "hunt");
+        // The committed hunt keeps running while its approach budget lasts.
+        assert_eq!(
+            s.choose(&m, None, None, &[], &profile(), 145.0, &open())
+                .unwrap(),
+            Vec3::new(2000.0, 500.0, 0.0)
+        );
+
+        // The hunt budget expires and concludes; the room stays blocked.
+        assert!(
+            s.choose(&m, None, None, &[], &profile(), 153.0, &open())
+                .is_none()
+        );
+
+        // Ordinary loot in the loop room (wanted but not urgent) is ignored.
+        m.ammo[GAUSS_AMMO_SLOT] = 10;
+        let clip2 = [item(52, "ammo_gaussclip", Vec3::new(200.0, 0.0, 0.0), true)];
+        assert!(
+            s.choose(&m, None, None, &clip2, &profile(), 154.0, &open())
+                .is_none(),
+            "non-urgent room loot must not beat the committed rotate"
+        );
+
+        // A contact inside the room does not re-magnetize during the rotate…
+        assert!(
+            s.choose(
+                &m,
+                None,
+                Some(Vec3::new(100.0, 0.0, 0.0)),
+                &[],
+                &profile(),
+                154.5,
+                &open()
+            )
+            .is_none()
+        );
+        // …but is investigated once the rotate has expired.
+        assert!(
+            s.choose(
+                &m,
+                None,
+                Some(Vec3::new(100.0, 0.0, 0.0)),
+                &[],
+                &profile(),
+                157.0,
+                &open()
+            )
+            .is_some(),
+            "after the rotate the fresh contact is credible again"
+        );
+        assert_eq!(s.intent(), "hunt");
     }
 }

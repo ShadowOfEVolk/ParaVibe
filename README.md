@@ -3,7 +3,7 @@
 <p align="center"><b>Half-Life Deathmatch</b> · GoldSrc / Metamod · Rust 2024 · Linux i686</p>
 <p align="center"><a href="#play">Install</a> · <a href="#meet-the-roster">Personalities</a> · <a href="#inside-a-match">Gameplay</a> · <a href="#server-console">Commands</a> · <a href="#development">Development</a></p>
 
-**ParaVibe** gives the first player on an empty Half-Life server someone to fight. When a second human enters the match, the bots leave. Spectators can watch without interrupting play. No client mod, model download, API key or inference server required.
+**ParaVibe** gives the first player on an empty Half-Life server someone to fight. When more players join, one bot stays as long as there's room. Spectators can watch without interrupting play. No client mod, model download, API key or inference server required.
 
 <a href="https://woofplay.gg/"><img src="docs/woofplay.jpg" align="left" width="72" height="72" alt="WoofPlay"></a>
   
@@ -41,14 +41,14 @@ docker build --output type=local,dest=dist .
 
 To roll back, stop HLDS, restore the previous plugin list and restart. ParaVibe uses its own directory and does not need to replace the game DLL.
 
-### Solo policy
+### Population policy
 
 | Humans playing | Owned bots |
 | :-- | :-- |
 | 0, no human spectators | None |
 | 0, at least one human spectator | Bots play each other, up to three by default |
 | 1 | Join one at a time, up to three by default |
-| 2 or more | Leave the match |
+| 2 or more | One bot, subject to the slot reserve |
 
 Spectators occupy slots but don't count as opponents. HLTV and other plugins' fake clients cannot start a match on their own. A player waiting to respawn still counts as playing. One free slot is reserved by default: a four-slot server with a single player can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
 
@@ -86,6 +86,7 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | System | What the player should notice |
 | :-- | :-- |
 | [Perception](src/perception.rs) | Field of view and sight traces gate visual contact. Sounds, last sightings and frequently visited places guide a search after contact breaks. |
+| [Hearing](src/hearing.rs) | Footsteps, jumps, reloads and gunfire draw attention even from behind. Volume, range and intervening walls affect audibility. Running strides and landings are estimated from movement when the engine doesn't report them. A hit can give a bearing without identifying the attacker. |
 | [Decisions](src/strategy.rs) | A bot weighs fighting, retreating, investigating and finding equipment. Short commitments keep it from reversing direction every frame. |
 | [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. On patrol, each bot prefers reachable areas it hasn't visited recently. Nearby supplies and threats can still draw it back. |
 | [Resource control](src/supplies.rs) | Weigh stock weapons, compatible ammunition, health, armor and Long Jump against what the bot already carries. An observed pickup starts an estimated return timer, not a guarantee that the item will be there. |
@@ -94,7 +95,7 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | [Map events](src/mechanics.rs) | Bots try nearby controls and learn from visible door movement, audible cues, deaths and survival. No map name or preset shelter coordinates are required. |
 | [Tactics](src/tactics.rs) | Pursue after a hit, flank a camper, break sight to reload or lure a pursuer into an ambush. |
 | [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
-| [Combat](src/combat.rs) | Reaction time, bounded turning speed, range and ammo affect firing and weapon selection. Projectile aim accounts for travel time. |
+| [Combat](src/combat.rs) | At range the crossbow user waits for the scope to settle. Unscoped bolts need projectile lead. Repeated sounds can support a predicted Tau Cannon shot through a thin wall; a single footstep isn't enough. |
 | [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. The game DLL decides whether a shot actually penetrates. |
 
 ### Why a bot goes there
@@ -103,7 +104,9 @@ The route graph answers *how to get there*. Each character separately learns *wh
 
 These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit.
 
-A bot can pause on a newly discovered balcony even before its first kill there. It looks down at visible approaches, shifts attention between sectors and moves on if nobody appears. Previously observed traffic helps it decide where to look. The server needs write access to save what the bots learn between sessions.
+A bot can pause on a newly discovered balcony even before its first kill there. It looks down at visible approaches, shifts attention between sectors and moves on if nobody appears. A noise can turn its head without making it leave the lookout.
+
+Patrols spread out across reachable areas and rotate away from repeated room loops. A recent fight can draw a bot back to a contested area by a safer route. Damage makes a particular spot less appealing, but the penalty fades. On a long clear run a bot can use Tau Cannon recoil to accelerate. The server needs write access to save what the bots learn between sessions.
 
 ### What survives a restart
 
@@ -117,7 +120,7 @@ An alarm is not a universal instruction to run. The bots need repeated evidence 
 | :-- | :-- |
 | `pb_status` · `pb_stats` | Inspect the plugin, population and runtime counters |
 | `pb_list` | List connected bots and their scores |
-| `pb_add` · `pb_kick` | Manage bots within the solo policy |
+| `pb_add` · `pb_kick` | Manage bots within the population policy |
 | `pb_reload` · `pb_reloadchat` | Reload configuration or just the dictionaries |
 | `pb_nav_stats` · `pb_nav_save` | Inspect or save learned routes and personal experience |
 | `pb_debug` | Toggle bot diagnostics including current intent, position and jump count |

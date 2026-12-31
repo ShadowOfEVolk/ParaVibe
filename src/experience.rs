@@ -66,6 +66,15 @@ const ITEM_CELL: f32 = 16.0;
 /// Gauss weapon bit / ammo slot (keep in sync with strategy.rs).
 const GAUSS_WBIT: u32 = 9;
 const GAUSS_AMMO_SLOT: usize = 9;
+/// Half-life of learned personal danger (seconds); persisted magnitudes are
+/// decayed to the current clock on save, transiently folded on touch.
+const DANGER_HALF_LIFE: f32 = 42.0;
+/// Witnessed-fight ring capacity: bounded, overwritten oldest-first.
+const WITNESS_CAP: usize = 24;
+/// Seconds a witnessed fight keeps pulling patrol goals before it fades.
+const WITNESS_FADE_S: f32 = 90.0;
+/// Radius around a witnessed fight where activity is felt.
+const WITNESS_RADIUS: f32 = 320.0;
 
 fn cell_key(p: Vec3, size: f32) -> (i32, i32, i32) {
     (
@@ -104,6 +113,9 @@ struct Cell {
     traffic: f32,
     /// 0..100, from damage taken here.
     danger: f32,
+    /// Transient decay anchor, never persisted: NaN until the first fold,
+    /// which anchors loaded magnitudes to the first real simulation time.
+    danger_at: f32,
     visits: u32,
     seen: u32,
     /// Continuous seconds of no contact while we are at/holding this spot;
@@ -159,10 +171,30 @@ impl Cell {
     fn value(&self) -> f32 {
         self.kills * 0.5 + self.vantage * 0.35 + self.traffic * 0.4
     }
+
+    /// Fold elapsed time into the stored danger magnitude (lazy decay, no
+    /// exp at lookup). Anchored at the cell's own anchor, or — for loaded
+    /// magnitudes never touched — at the global first-simulation anchor.
+    /// Ordinary touches never reset the anchor, they only continue decay
+    /// from it.
+    fn fold_danger(&mut self, now: f32, base: f32) {
+        // Events stamped before the first clock advance (load/start) must
+        // not accrue phantom decay from time zero: never decay from earlier
+        // than the global first-simulation anchor.
+        let base = if self.danger_at.is_finite() {
+            self.danger_at.max(base)
+        } else {
+            base
+        };
+        if now.is_finite() && now > base && self.danger > 0.0 {
+            self.danger *= 0.5f32.powf((now - base) / DANGER_HALF_LIFE);
+        }
+        self.danger_at = now;
+    }
 }
 
 /// Spatial experience memory for one bot profile on one map.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Experience {
     cells: HashMap<(i32, i32, i32), Cell>,
     /// Revisited movement spots (Gauss/LJ pads, crossings): pos + pass count.
@@ -177,23 +209,84 @@ pub(crate) struct Experience {
     /// Pickup spots observed in line of sight: quantized pos + stable class
     /// hash (never the entity id).
     items: HashMap<((i32, i32, i32), u64), SpotObs>,
+    /// Fixed ring of recently witnessed personal fights (own fresh
+    /// sightings, damage taken): overwritten oldest-first, never grown.
+    witnesses: [(Vec3, f32); WITNESS_CAP],
+    witness_i: usize,
+    /// Transient, never persisted: the first real simulation time after
+    /// load/start. Loaded danger magnitudes decay from this instant even
+    /// if their cells are never touched again.
+    load_anchor: f32,
+}
+
+impl Default for Experience {
+    fn default() -> Self {
+        Experience {
+            cells: HashMap::default(),
+            hotspots: HashMap::default(),
+            clock: 0.0,
+            enc_from: Vec3::default(),
+            enc_last: f32::NAN,
+            prev: None,
+            items: HashMap::default(),
+            witnesses: [(Vec3::ZERO, f32::NEG_INFINITY); WITNESS_CAP],
+            witness_i: 0,
+            load_anchor: f32::NAN,
+        }
+    }
 }
 
 impl Experience {
     fn touch(&mut self, key: (i32, i32, i32), pos: Vec3, now: f32) -> &mut Cell {
+        let anchor = self.load_anchor;
         let cell = self.cells.entry(key).or_insert_with(|| Cell {
             pos,
             ..Cell::default()
         });
+        cell.fold_danger(now, anchor);
         cell.last_touch = now;
         cell
+    }
+
+    /// Advance the simulation clock; the first advance after load/start
+    /// anchors decay of all loaded magnitudes to real simulation time.
+    fn advance_clock(&mut self, now: f32) {
+        self.clock = self.clock.max(now);
+        if !self.load_anchor.is_finite() {
+            self.load_anchor = self.clock;
+        }
+    }
+
+    /// Decay-corrected danger magnitude as of the current clock, whether or
+    /// not the cell has been touched recently. One view shared by lookups
+    /// and persistence, so a saved magnitude matches what was observed.
+    fn danger_now(&self, c: &Cell) -> f32 {
+        let base = if c.danger_at.is_finite() {
+            c.danger_at.max(self.load_anchor)
+        } else {
+            self.load_anchor
+        };
+        if c.danger > 0.0 && base.is_finite() && self.clock > base {
+            c.danger * 0.5f32.powf((self.clock - base) / DANGER_HALF_LIFE)
+        } else {
+            c.danger
+        }
+    }
+
+    /// Record a personally witnessed fight location in the bounded ring.
+    fn witness(&mut self, pos: Vec3, now: f32) {
+        if !finite(pos) || !now.is_finite() {
+            return;
+        }
+        self.witnesses[self.witness_i % WITNESS_CAP] = (pos, now);
+        self.witness_i = self.witness_i.wrapping_add(1);
     }
 
     pub(crate) fn sight(&mut self, origin: Vec3, enemy: Vec3, now: f32) {
         if !finite(origin) || !finite(enemy) || !now.is_finite() || now < 0.0 {
             return;
         }
-        self.clock = self.clock.max(now);
+        self.advance_clock(now);
         // Frame spam / same standing enemy: only a fresh encounter counts.
         // Movement is measured from the encounter start, so a mover crossing
         // the threshold opens a new encounter even between frames.
@@ -255,6 +348,9 @@ impl Experience {
             t += 1.5;
         }
         cell.traffic = (cell.traffic * 0.85 + t).min(20.0);
+        // A fresh sighting is a personally witnessed fight marker; frame
+        // spam re-observations above never reach this point.
+        self.witness(enemy, now);
     }
 
     pub(crate) fn kill(&mut self, pos: Vec3) {
@@ -287,16 +383,18 @@ impl Experience {
         cell.danger = (cell.danger + amount.clamp(0.0, 100.0) * 0.5).min(100.0);
         // Getting shot here means this spot is exposed, not a good vantage.
         cell.vantage *= 0.9;
+        self.witness(pos, self.clock); // we personally got hurt here
     }
 
     pub(crate) fn visit(&mut self, pos: Vec3, visible: bool, now: f32) {
         if !finite(pos) || !now.is_finite() || now < 0.0 {
             return;
         }
-        self.clock = self.clock.max(now);
+        self.advance_clock(now);
         // Only refresh statistics for cells we already know; passing by an
         // unknown spot must not fabricate experience data.
         let (cx, cy, cz) = cell_key(pos, CELL);
+        let anchor = self.load_anchor;
         // Brain holds within 48u of the goal, which can fall into a
         // neighbouring cell: credit every known cell we actually stand at.
         for dx in -1..=1 {
@@ -314,6 +412,9 @@ impl Experience {
                     } else {
                         0.0
                     };
+                    // Continue decay from the stored anchor; an ordinary
+                    // visit never resets it.
+                    cell.fold_danger(now, anchor);
                     cell.last_touch = now;
                     cell.visits += 1;
                     cell.hold += delta.min(EMPTY_GAP_CAP_S);
@@ -335,18 +436,44 @@ impl Experience {
             return 100.0;
         }
         let (cx, cy, cz) = cell_key(pos, CELL);
-        let mut d = 0.0f32;
+        let mut d = 0.0;
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(cell) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
                         let dist = cell.pos.distance_squared(pos);
-                        d += cell.danger * (-dist / (2.0 * CELL * CELL)).exp();
+                        d += self.danger_now(cell) * (-dist / (2.0 * CELL * CELL)).exp();
                     }
                 }
             }
         }
         d.min(100.0)
+    }
+
+    /// Personal recent-combat activity 0..1 around `pos`: witnessed fights
+    /// only (own fresh sightings, own damage), spread over the surrounding
+    /// area so a nearby alternative approach also scores, fading linearly
+    /// to zero over WITNESS_FADE_S. Fixed-ring lookup: no exp, no allocs.
+    pub(crate) fn activity(&self, pos: Vec3, now: f32) -> f32 {
+        if !finite(pos) || !now.is_finite() {
+            return 0.0;
+        }
+        let mut a = 0.0f32;
+        for &(p, at) in &self.witnesses {
+            let age = now - at;
+            if !(0.0..WITNESS_FADE_S).contains(&age) {
+                continue;
+            }
+            let dist = p.distance(pos);
+            if dist >= WITNESS_RADIUS {
+                continue;
+            }
+            a += (1.0 - age / WITNESS_FADE_S) * (1.0 - dist / WITNESS_RADIUS);
+            if a >= 1.0 {
+                return 1.0;
+            }
+        }
+        a
     }
 
     /// Best experience goal: world position and competitive score 0..120.
@@ -573,7 +700,7 @@ impl Experience {
         if !finite(pos) || classname.is_empty() || !now.is_finite() || now < 0.0 {
             return;
         }
-        self.clock = self.clock.max(now);
+        self.advance_clock(now);
         let key = (cell_key(pos, ITEM_CELL), class_hash(classname));
         if self.items.len() >= MAX_ITEM_SPOTS && !self.items.contains_key(&key) {
             return;
@@ -648,6 +775,11 @@ impl Experience {
     /// Bounded, versioned, atomic persistence. Transient timers are skipped;
     /// only finite, clamped data is written. No PII: geometry numbers only.
     pub(crate) fn save(&self, path: &Path) -> std::io::Result<()> {
+        // Decay stored danger magnitudes to the read view of the current
+        // clock before they are written; the transient anchors are not
+        // persisted, so reloading starts from the decayed value (no double
+        // decay) and re-anchors on the first real simulation time.
+        let persisted = |c: &Cell| -> f32 { self.danger_now(c) };
         // Storage budget: rank by value minus danger cost, keep the strongest.
         let mut kept: Vec<(&(i32, i32, i32), &Cell)> = self.cells.iter().collect();
         if kept.len() > MAX_CELLS {
@@ -671,7 +803,7 @@ impl Experience {
                 c.kills,
                 c.vantage,
                 c.traffic,
-                c.danger,
+                persisted(c),
                 c.traffic_pos.x,
                 c.traffic_pos.y,
                 c.traffic_pos.z,
@@ -1308,6 +1440,99 @@ mod tests {
         assert_eq!(x.respawn_interval(Vec3::NAN, "item_healthkit"), None);
     }
     #[test]
+    fn witnessed_fights_create_temporary_attraction() {
+        let mut x = Experience::default();
+        let fight = Vec3::new(500.0, 0.0, 0.0);
+        x.sight(Vec3::ZERO, fight, 1.0); // fresh sighting records the fight
+        let now = 2.0;
+        assert!(
+            x.activity(fight, now) > 0.0,
+            "witnessed fight creates attraction"
+        );
+        // Area effect: a nearby approach route scores too, and the exact
+        // point is not privileged over a slightly offset approach.
+        let approach = fight + Vec3::new(120.0, 0.0, 0.0);
+        assert!(x.activity(approach, now) > 0.0);
+        assert!(x.activity(fight + Vec3::new(2000.0, 0.0, 0.0), now) == 0.0);
+        // Damage taken also marks a hotspot.
+        let mut y = Experience::default();
+        y.hurt(Vec3::new(0.0, 0.0, 0.0), 30.0);
+        assert!(y.activity(Vec3::new(64.0, 0.0, 0.0), 1.0) > 0.0);
+        // Activity fades completely over the fade window.
+        assert_eq!(x.activity(fight, 1.0 + WITNESS_FADE_S + 1.0), 0.0);
+        assert!(x.activity(fight, 1.0 + WITNESS_FADE_S / 2.0) > 0.0);
+        // Re-observation frame spam does not multiply attraction.
+        for i in 1..50 {
+            x.sight(Vec3::ZERO, fight, 1.0 + i as f32 * 0.05);
+        }
+        let spammed = x.activity(fight, 6.0);
+        let mut once = Experience::default();
+        once.sight(Vec3::ZERO, fight, 1.0);
+        assert!((spammed - once.activity(fight, 6.0)).abs() < 1e-4);
+        assert_eq!(x.activity(Vec3::NAN, 1.0), 0.0);
+    }
+
+    #[test]
+    fn witness_ring_stays_bounded_and_overwrites_oldest() {
+        let mut x = Experience::default();
+        let first = Vec3::new(0.0, 0.0, 0.0);
+        x.sight(Vec3::new(9000.0, 0.0, 0.0), first, 1.0);
+        // More fresh encounters than ring slots, each far from the others.
+        for i in 0..(WITNESS_CAP + 8) as i32 {
+            let p = Vec3::new(2000.0 * (i + 1) as f32, 0.0, 0.0);
+            x.sight(p, p, 1.0 + (i + 1) as f32 * 2.0);
+        }
+        // The oldest marker was overwritten: no attraction left at it (all
+        // markers are still inside the fade window, so only the ring did it).
+        assert_eq!(x.activity(first, 2.0 + (WITNESS_CAP + 8) as f32 * 2.0), 0.0);
+        // The newest one still pulls.
+        let last = Vec3::new(2000.0 * (WITNESS_CAP + 8) as f32, 0.0, 0.0);
+        assert!(x.activity(last, 2.0 + (WITNESS_CAP + 8) as f32 * 2.0) > 0.0);
+    }
+
+    #[test]
+    fn loaded_danger_decays_from_first_simulation_anchor() {
+        let dir = std::env::temp_dir().join("paravibe_xp_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("decay.xp");
+        let _ = std::fs::remove_file(&path);
+        let mut x = Experience::default();
+        let spot = Vec3::new(0.0, 0.0, 0.0);
+        x.hurt(spot, 40.0); // danger = 20
+        let before = x.danger(spot);
+        x.save(&path).unwrap();
+        let mut y = Experience::load(&path).unwrap();
+        assert!((y.danger(spot) - before).abs() < 1e-4);
+        // First visit anywhere anchors loaded values to real sim time; the
+        // danger site itself is never touched and still decays while we
+        // stay 84s (two half-lives) 2000u away: <= 1/4 of the original.
+        let away = Vec3::new(2000.0, 0.0, 0.0);
+        y.visit(away, false, 100.0);
+        y.visit(away, false, 100.4);
+        assert!(
+            // Anchor itself + 0.4 s of clock: only sub-percent decay.
+            y.danger(spot) > before - 0.5,
+            "anchor visit must not decay yet"
+        );
+        y.visit(away, false, 184.0);
+        let decayed = y.danger(spot);
+        assert!(
+            decayed <= before * 0.26 && decayed > before * 0.1,
+            "away decay from global anchor: {decayed} vs {before}"
+        );
+        // An ordinary touch continues decay from the anchor, never resets
+        // the magnitude back up to the loaded value.
+        y.visit(spot, true, 184.4);
+        assert!(y.danger(spot) < decayed, "touch must not resurrect danger");
+        // Save folds the decay into the persisted magnitude: reload keeps
+        // the decayed value (no resurrection), still binary-compatible v2.
+        y.save(&path).unwrap();
+        let z = Experience::load(&path).unwrap();
+        assert!((z.danger(spot) - y.danger(spot)).abs() < 1e-4);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn invalid_inputs_ignored() {
         let mut x = Experience::default();
         x.sight(Vec3::NAN, Vec3::ZERO, 1.0);
@@ -1320,6 +1545,8 @@ mod tests {
         assert_eq!(x.len(), 0);
         assert_eq!(x.danger(Vec3::NAN), 100.0);
         assert_eq!(x.watch_target(Vec3::NAN), None);
+        assert_eq!(x.activity(Vec3::NAN, 1.0), 0.0);
+        assert_eq!(x.activity(Vec3::ZERO, f32::NAN), 0.0);
     }
 
     #[test]

@@ -97,6 +97,16 @@ const STUCK_TIME: f32 = 1.5;
 const STUCK_MOVE_SQ: f32 = 16.0 * 16.0;
 /// Damage memory fully decays after this many seconds.
 const DANGER_DECAY: f32 = 120.0;
+/// Stored danger saturates here: a long fight marks a spot as hot but never
+/// lets it grow without bound (roam and A* treat the excess identically).
+const DANGER_CAP: f32 = 100.0;
+/// Roam risk penalty at (and above) the old veto threshold of 25 danger:
+/// small and capped, so a hurt zone loses only to comparably stale safe
+/// alternatives — never a hard blacklist.
+const ROAM_RISK_PENALTY: f32 = 35.0;
+/// Roam bonus for a spot with own witnessed fight activity (0..1): patrol
+/// gravitates to busy areas over dead ones at equal staleness.
+const ROAM_ACTIVITY_BONUS: f32 = 50.0;
 const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 /// Default trace-exploration reach per waypoint.
 const EXPLORE_DIST: f32 = 256.0;
@@ -123,6 +133,27 @@ const RECENT_VISIT_PENALTY: f32 = 400.0;
 const ROAM_STALE_CAP: f32 = 600.0;
 /// Clear line of sight up to this distance means walk straight at the goal.
 const DIRECT_GOAL_DIST: f32 = 240.0;
+/// Coarse roam district size: room-scale loop escape operates at this grain,
+/// above the per-node recent radius.
+const DISTRICT: f32 = 512.0;
+/// Weight per recent second spent inside a district, capped at DISTRICT_CAP
+/// seconds: nodes in a paced district are shaded out of roam picks.
+const DISTRICT_VISIT_PENALTY: f32 = 150.0;
+const DISTRICT_CAP: f32 = 3.0;
+/// Stale districts farther than this get a proportionate bonus so a distant
+/// frontier beats a barely-staler node in the same room.
+const ROAM_DISTANT_SPAN: f32 = 1024.0;
+const ROAM_DISTANT_BONUS: f32 = 80.0;
+/// U-turn cost when picking a new course: keeps a course across ordinary
+/// junctions while staying under the distant-zone bonus, so a stale far
+/// district reachable only backwards still wins when forward is exhausted.
+const ROAM_BACK_PENALTY: f32 = 40.0;
+/// Soft penalty for districts another bot's committed roam target occupies:
+/// spreads simultaneous patrol destinations without hard-blocking anything.
+const ROAM_RESERVE_PENALTY: f32 = 250.0;
+/// Ephemeral cross-bot district reservation lifetime and bound.
+const RESERVE_TTL: f32 = 25.0;
+const RESERVE_CAP: usize = 32;
 /// Goal moves farther than this (or Some<->None): cached path is stale.
 const GOAL_CHANGE_DIST: f32 = 96.0;
 /// Seconds without closing in on the current waypoint before dropping the path.
@@ -147,6 +178,16 @@ fn cell(p: Vec3) -> (i32, i32, i32) {
         (p.x / CELL).floor() as i32,
         (p.y / CELL).floor() as i32,
         (p.z / CELL).floor() as i32,
+    )
+}
+
+/// Coarse spatial bucket for roam-level decisions (escape loops, spread
+/// simultaneous destinations): far coarser than the danger `cell` grid.
+fn district(p: Vec3) -> (i32, i32, i32) {
+    (
+        (p.x / DISTRICT).floor() as i32,
+        (p.y / DISTRICT).floor() as i32,
+        (p.z / DISTRICT).floor() as i32,
     )
 }
 
@@ -205,6 +246,10 @@ pub struct Graph {
     /// trusted after JUMP_MIN_EVIDENCE distinct traversals. Bounded, and
     /// never persisted: a loaded graph's jump edges were already vetted.
     jump_evidence: HashMap<(u32, u32), u32>,
+    /// Ephemeral, never-persisted district reservations: district -> expiry.
+    /// Each committed roam target shades its district for other bots so
+    /// simultaneous patrol destinations spread out. Not bots' positions.
+    reservations: RefCell<HashMap<(i32, i32, i32), f32>>,
 }
 
 impl Graph {
@@ -435,7 +480,10 @@ impl Graph {
             return;
         }
         let e = self.danger.entry(cell(pos)).or_insert((0.0, now));
-        e.0 += damage;
+        // Decay what is already stored over the elapsed time before adding,
+        // then cap: repeated hits in one fight saturate instead of piling up.
+        let age = (now - e.1).max(0.0);
+        e.0 = (e.0 * (1.0 - age / DANGER_DECAY).max(0.0) + damage).min(DANGER_CAP);
         e.1 = now;
     }
 
@@ -727,6 +775,10 @@ pub struct Route {
     /// Committed roam target node: kept until reached or stale, so free
     /// exploration does not re-plan a new course at every junction.
     roam_target: Option<u32>,
+    /// When the current roam target was picked: commitment changes (like the
+    /// paced-district escape) need this age, so a fresh pick is never undone
+    /// by its own reservation before the bot even sets out.
+    roam_since: f32,
     /// Nodes A* could not reach: bounded blacklist when picking roam targets.
     roam_skip: Vec<u32>,
     /// Personal recent-position ring: ~1 Hz samples over RECENT_WINDOW,
@@ -1252,10 +1304,15 @@ impl Graph {
     }
 
     /// Frontier roam target: linked, stale (least-recently-visited first),
-    /// not damaged in this match or personally dangerous, optionally skipping
-    /// a known-unreachable node. With a direction, continuing forward is
-    /// preferred and turning back is heavily penalized, so roam commits to a
-    /// course instead of U-turning at every junction.
+    /// optionally skipping a known-unreachable node. Danger is a capped
+    /// moderate penalty, never a veto: a recently hurt zone stays reachable
+    /// when no comparably stale alternative exists. District-level shading
+    /// escapes a paced-in
+    /// room even when the per-node radius misses it, distant stale districts
+    /// get a proportionate bonus, and reversing through a known corridor is
+    /// allowed (moderate U-turn cost) once forward is exhausted. Districts
+    /// reserved by other bots' committed targets are softly avoided, so
+    /// simultaneous patrol destinations spread without hard blocking.
     fn pick_roam(
         &self,
         exclude: u32,
@@ -1304,16 +1361,27 @@ impl Graph {
         }
         reach.stack = stack;
         let dir_ok = dir.length_squared() > 0.5;
+        // District keys/weights of this bot's recent samples: fixed-size
+        // stack arrays, no per-pick heap allocation.
+        let mut dkeys = [(0i32, 0i32, 0i32); RECENT_SAMPLES];
+        let mut dweights = [0.0f32; RECENT_SAMPLES];
+        let mut districts = 0usize;
+        for &(p, t) in recent {
+            let sa = now - t;
+            if sa <= 0.0 || sa > RECENT_WINDOW {
+                continue;
+            }
+            dkeys[districts] = district(p);
+            dweights[districts] = 1.0 - sa / RECENT_WINDOW;
+            districts += 1;
+        }
+        let res = self.reservations.borrow();
         let mut best: Option<(f32, u32)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
             let id = i as u32;
             // Cheap reachability/blacklist filters first; danger and
             // personal-history checks only for plausible candidates.
             if reach.mark[i] != epoch || id == exclude || skip.contains(&id) {
-                continue;
-            }
-            let personal = xp.map_or(0.0, |x| x.danger(n.pos));
-            if self.danger_at(n.pos, now) + personal > 25.0 {
                 continue;
             }
             // Small clock offsets should not make a fresh trail a new destination.
@@ -1324,17 +1392,42 @@ impl Graph {
             // Bounded staleness: prior-session timestamps must not swamp
             // the direction and personal-history terms below.
             let mut s = age.clamp(0.0, ROAM_STALE_CAP);
-            if dir_ok {
-                let u = n.pos - from;
-                let flat = Vec3::new(u.x, u.y, 0.0);
-                if flat.length_squared() > 1.0 {
+            // Soft risk: dangerous is penalized, not excluded; the cap keeps
+            // a recent death from permanently blacklisting a zone.
+            let risk = self.danger_at(n.pos, now) + xp.map_or(0.0, |x| x.danger(n.pos));
+            s -= ROAM_RISK_PENALTY * (risk / 25.0).min(1.0);
+            // Witnessed-fight activity makes a zone attractive for patrol.
+            s += ROAM_ACTIVITY_BONUS * xp.map_or(0.0, |x| x.activity(n.pos, now));
+            let u = n.pos - from;
+            let flat = Vec3::new(u.x, u.y, 0.0);
+            if flat.length_squared() > 1.0 {
+                // Distance bonus: stale zones far from here beat a
+                // barely-staler node in the same room.
+                s += ROAM_DISTANT_BONUS * (flat.length() / ROAM_DISTANT_SPAN).min(1.0);
+                if dir_ok {
                     let d = flat.normalize().dot(dir);
                     if d < -0.2 {
-                        s -= 1000.0;
+                        // Moderate U-turn cost: a known reverse corridor to a
+                        // much staler district must still be able to win.
+                        s -= ROAM_BACK_PENALTY;
                     } else {
                         s += 10.0 * d.max(0.0);
                     }
                 }
+            }
+            // District shading from our own recent trail: room-scale loops
+            // larger than the per-node radius still count as revisited.
+            let dkey = district(n.pos);
+            let mut dw = 0.0;
+            for k in 0..districts {
+                if dkeys[k] == dkey {
+                    dw += dweights[k];
+                }
+            }
+            s -= DISTRICT_VISIT_PENALTY * dw.min(DISTRICT_CAP);
+            // Soft spread: another bot is already committed to this district.
+            if res.get(&dkey).is_some_and(|&exp| exp > now) {
+                s -= ROAM_RESERVE_PENALTY;
             }
             // Decay-weighted personal visits: a region this bot paced in
             // recently is worth leaving; old-epoch stamps (age < 0) count
@@ -1379,8 +1472,30 @@ impl Route {
                 || adj.values().any(|l| l.contains(&t));
             let visited_fresh = (now - n.last_visit).abs() < ROAM_FRESH_VISIT;
             let reached = n.pos.distance_squared(pos) <= WAYPOINT_REACH_SQ;
-            let dangerous = graph.danger_at(n.pos, now) + xp.danger(n.pos) > 25.0;
-            if linked && !visited_fresh && !reached && !dangerous {
+            // Commitment must not hold us inside a district we have been
+            // pacing in: that is a loop, not a course. Drop and repick —
+            // district shading then sends the pick elsewhere.
+            let mut paced = 0.0;
+            if !reached {
+                let dkey = district(n.pos);
+                for &(p, st) in &self.recent[..self.recent_len] {
+                    let sa = now - st;
+                    if sa <= 0.0 || sa > RECENT_WINDOW {
+                        continue;
+                    }
+                    if district(p) == dkey {
+                        paced += 1.0 - sa / RECENT_WINDOW;
+                    }
+                }
+            }
+            if linked && !visited_fresh && !reached && paced < DISTRICT_CAP {
+                return Some(t);
+            }
+            // The paced-district escape only fires for a commitment that has
+            // had time to play out: a brand-new pick must not be instantly
+            // invalidated by its own district reservation or by pacing
+            // samples taken before it existed.
+            if paced >= DISTRICT_CAP && now - self.roam_since < 2.0 {
                 return Some(t);
             }
             self.roam_target = None;
@@ -1404,6 +1519,20 @@ impl Route {
             &mut self.roam_scratch,
         )?;
         self.roam_target = Some(t);
+        self.roam_since = now;
+        // Reserve the target's district for a while so other bots picking a
+        // roam target in the same instant spread out. Bounded and expiring.
+        let key = district(graph.nodes[t as usize].pos);
+        let mut res = graph.reservations.borrow_mut();
+        if res.len() >= RESERVE_CAP {
+            res.retain(|_, &mut exp| exp > now);
+            if res.len() >= RESERVE_CAP {
+                if let Some(k) = res.keys().next().copied() {
+                    res.remove(&k);
+                }
+            }
+        }
+        res.insert(key, now + RESERVE_TTL);
         Some(t)
     }
 }
@@ -2859,6 +2988,180 @@ mod tests {
             Some(1),
             "reachable when longjump allowed"
         );
+    }
+
+    /// A room district (district (0,0), nodes 2..6) whose only way out toward
+    /// the far district runs backwards along the corridor (nodes 1, 0). The
+    /// bot has paced in the room, so every room node is shaded by district;
+    /// the far node is much staler and must win despite the U-turn cost.
+    fn room_loop_graph() -> Graph {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[
+                Vec3::new(-450.0, 0.0, 0.0),
+                Vec3::new(-300.0, 0.0, 0.0),
+                Vec3::new(-150.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(150.0, 0.0, 0.0),
+                Vec3::new(150.0, 150.0, 0.0),
+                Vec3::new(0.0, 150.0, 0.0),
+            ],
+            &Flat,
+        );
+        // The escape must have been traversed in the outbound direction.
+        walk(
+            &mut g,
+            2,
+            1.0,
+            &[
+                Vec3::ZERO,
+                -150.0 * Vec3::X,
+                -300.0 * Vec3::X,
+                -450.0 * Vec3::X,
+            ],
+            &Flat,
+        );
+        // Room nodes mildly stale, far node much staler.
+        for n in &mut g.nodes[3..7] {
+            n.last_visit = 80.0;
+        }
+        g.nodes[0].last_visit = 0.0;
+        g
+    }
+
+    #[test]
+    fn recent_death_does_not_blacklist_only_remote_zone() {
+        let mut g = Graph::default();
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[Vec3::ZERO, Vec3::new(150.0, 0.0, 0.0)],
+            &Flat,
+        );
+        // Bot died here seconds ago: the zone is hot but the only reachable
+        // stale spot on this branch — roam must still pick it.
+        g.danger(g.nodes[1].pos, 100.0, 99.0);
+        let mut r = Route::default();
+        assert_eq!(
+            pick(&g, &mut r, false),
+            Some(1),
+            "soft risk penalty, never a hard danger veto"
+        );
+    }
+
+    #[test]
+    fn busy_zone_attracts_over_equally_stale_dead_zone() {
+        let mut g = fork_graph();
+        g.nodes[1].last_visit = 50.0;
+        g.nodes[2].last_visit = 50.0;
+        let mut xp = crate::experience::Experience::default();
+        // Node 1: own death; node 2: witnessed fight (kill + sightings —
+        // sight records activity at the seen enemy's position, so the enemy
+        // must be at node 2).
+        xp.hurt(g.nodes[1].pos, 100.0);
+        xp.kill(g.nodes[2].pos);
+        xp.sight(g.nodes[1].pos, g.nodes[2].pos, 99.0);
+        xp.sight(
+            g.nodes[1].pos + Vec3::new(20.0, 0.0, 0.0),
+            g.nodes[2].pos,
+            99.5,
+        );
+        let mut r = Route::default();
+        assert_eq!(
+            g.pick_roam(
+                0,
+                100.0,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Some(&xp),
+                &[],
+                &[],
+                false,
+                &mut r.roam_scratch,
+            ),
+            Some(2),
+            "activity pulls patrol toward the busy zone over the dead one"
+        );
+    }
+
+    #[test]
+    fn room_loop_escapes_via_reverse_corridor() {
+        let g = room_loop_graph();
+        let mut r = Route::default();
+        // Paced in the room district: three 1 Hz samples inside it.
+        for i in 0..3usize {
+            r.recent[i] = (Vec3::new(50.0 + 30.0 * i as f32, 50.0, 0.0), 99.0);
+        }
+        r.recent_len = 3;
+        // Facing deeper into the room (+X): the escape is a reverse move.
+        let t = g.pick_roam(
+            3,
+            100.0,
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::X,
+            None,
+            &[],
+            &r.recent[..r.recent_len],
+            false,
+            &mut r.roam_scratch,
+        );
+        assert_eq!(
+            t,
+            Some(0),
+            "stale far district wins through the reverse corridor"
+        );
+        // Commitment: roam_node holds the escaped-to target across calls.
+        let xp = crate::experience::Experience::default();
+        r.heading = Vec3::X;
+        let t1 = r.roam_node(&g, 3, Vec3::new(10.0, 10.0, 0.0), 100.0, &xp, false);
+        let t2 = r.roam_node(&g, 3, Vec3::new(10.0, 10.0, 0.0), 100.5, &xp, false);
+        assert_eq!(t1, Some(0));
+        assert_eq!(t2, Some(0), "commitment keeps the escape target");
+    }
+
+    #[test]
+    fn two_bots_reserve_different_districts() {
+        let mut g = Graph::default();
+        // 150-unit hops keep every edge walkable on foot (no longjump), so
+        // the reachability flood marks the terminals. Intermediates are
+        // stamped fresh so each bot has exactly one stale candidate: its
+        // far terminal (node 9 for A, node 18 for B).
+        let lane = |g: &mut Graph, slot: i32, axis: usize| {
+            let points: Vec<Vec3> = (0..=10)
+                .map(|i| {
+                    let mut p = Vec3::ZERO;
+                    p[axis] = 150.0 * i as f32;
+                    p
+                })
+                .collect();
+            walk(g, slot, 0.0, &points, &Flat);
+        };
+        lane(&mut g, 1, 0);
+        lane(&mut g, 2, 1);
+        for i in (1..9).chain(10..18) {
+            g.nodes[i].last_visit = 100.0;
+        }
+        g.nodes[9].last_visit = 0.0;
+        g.nodes[18].last_visit = 0.0;
+        let xp = crate::experience::Experience::default();
+        let mut a = Route::default();
+        let mut b = Route::default();
+        let ta = a.roam_node(&g, 0, Vec3::ZERO, 100.0, &xp, false);
+        let tb = b.roam_node(&g, 0, Vec3::ZERO, 100.0, &xp, false);
+        assert_eq!(ta, Some(9), "equal scores: the first candidate wins");
+        assert_eq!(
+            tb,
+            Some(18),
+            "bot B's pick is spread away from bot A's reserved district"
+        );
+        // Reservations expire: a later picker can take the first district.
+        let mut c = Route::default();
+        let tc = c.roam_node(&g, 0, Vec3::ZERO, 100.0 + RESERVE_TTL + 1.0, &xp, false);
+        assert_eq!(tc, Some(9), "expired reservation stops biasing");
     }
 
     #[test]

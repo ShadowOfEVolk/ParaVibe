@@ -11,12 +11,14 @@ use crate::config::Config;
 use crate::dialogue::{Chat, Event, Speaker};
 use crate::engine;
 use crate::experience::Experience;
+use crate::hearing::{Kind, Noise};
 use crate::movement::IN_JUMP;
 use crate::navigation::Graph;
 use crate::tactics::Tactics;
 use crate::world::{Action, Item, Player, Profile};
 use glam::Vec3;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Seconds after death before the bot starts pressing fire to respawn.
@@ -27,14 +29,25 @@ const RESPAWN_TAP: f32 = 0.25;
 const JOIN_INTERVAL: f32 = 1.0;
 /// Seconds between debug dumps while debug mode is on.
 const DEBUG_INTERVAL: f32 = 1.0;
-/// Hearing radius in units; sounds beyond this stay local to other players.
-const HEAR_RADIUS: f32 = 768.0;
+/// Footfall stride distance in units; running covers this per footfall.
+const STEP_DIST: f32 = 62.0;
+/// Lower bound between synthesized footfalls, whatever the speed.
+const STEP_MIN_GAP: f32 = 0.25;
+/// Horizontal speed at or above which a client counts as running.
+const RUN_SPEED: f32 = 150.0;
+/// One-frame displacement beyond any legal movement is a teleport/placement.
+const TELEPORT_DIST: f32 = 256.0;
+/// Damage origins this close (horizontal) to the listener are the bolt or
+/// blast at the victim itself: no bearing to learn, so they are ignored.
+const DAMAGE_NEAR: f32 = 48.0;
+/// Consecutive engine hooks replaying one sound land within this window.
+const HOOK_WINDOW: f32 = 0.1;
+/// Hook replays of one sound originate within this distance of each other.
+const HOOK_NEAR: f32 = 64.0;
 /// Frame-time spikes (loading hitches) skip the brain tick entirely.
 const MAX_DT: f32 = 0.5;
 /// Bots join while at least this many real clients (watchers included).
 const REAL_MIN: usize = 1;
-/// Bots stay only while at most this many clients are actually playing.
-const PLAYING_MAX: usize = 1;
 /// HLDM `IN_ATTACK` button bit.
 const IN_ATTACK: u16 = 1 << 0;
 /// Seconds between experience dirty checkpoints (never per tick).
@@ -45,6 +58,76 @@ const PING_SCAN_INTERVAL: f32 = 10.0;
 const PING_FALLBACK: f32 = 50.0;
 /// How fast the emulated latency chases its per-frame target.
 const PING_SMOOTH: f32 = 3.0;
+
+/// Horizontal (X/Y) distance; movement and damage bearings are planar in HL.
+fn horiz_dist(a: Vec3, b: Vec3) -> f32 {
+    (Vec3::new(a.x, a.y, 0.0) - Vec3::new(b.x, b.y, 0.0)).length()
+}
+
+/// Pure footfall machine over one snapshot. Returns the kind to emit, if
+/// any, and the updated tracker: running strides emit Step at discrete
+/// footfalls, groundings emit Jump; stationary, crouch-walking, ladder,
+/// water, dead and spectator/proxy clients stay silent, and a displacement
+/// beyond any legal frame movement (teleport, respawn placement) resets
+/// without emitting. Nothing is remembered beyond the tracker.
+fn step_update(trk: Option<StepTrk>, p: &Player, now: f32) -> (Option<Kind>, StepTrk) {
+    let Some(mut trk) = trk else {
+        return (
+            None,
+            StepTrk {
+                foot: p.pos,
+                last: now,
+                grounded: p.grounded,
+            },
+        );
+    };
+    let was_grounded = trk.grounded;
+    trk.grounded = p.grounded;
+    if !p.alive || p.spectator || p.proxy || p.ducked || p.water > 0 || p.ladder {
+        return (None, trk);
+    }
+    if horiz_dist(trk.foot, p.pos) > TELEPORT_DIST {
+        trk.foot = p.pos;
+        trk.last = now;
+        return (None, trk);
+    }
+    if !was_grounded && p.grounded {
+        // Landing thump; strides measure afresh from here.
+        trk.foot = p.pos;
+        trk.last = now;
+        return (Some(Kind::Jump), trk);
+    }
+    let speed = horiz_dist(p.velocity, Vec3::ZERO);
+    if p.grounded
+        && speed >= RUN_SPEED
+        && now - trk.last >= STEP_MIN_GAP
+        && horiz_dist(trk.foot, p.pos) >= STEP_DIST
+    {
+        trk.foot = p.pos;
+        trk.last = now;
+        return (Some(Kind::Step), trk);
+    }
+    if !p.grounded || speed < RUN_SPEED {
+        // Not running: strides never accumulate across the quiet stretch.
+        trk.foot = p.pos;
+    }
+    (None, trk)
+}
+
+/// Damage origins at least DAMAGE_NEAR away (horizontal, from the
+/// listener's eye) carry a learnable bearing.
+fn damage_audible(eye: Vec3, pos: Vec3) -> bool {
+    horiz_dist(eye, pos) >= DAMAGE_NEAR
+}
+
+/// Consecutive engine hooks (EmitSound + event dispatch) replay one sound:
+/// same source within HOOK_WINDOW seconds and HOOK_NEAR units is a replay.
+fn hook_duplicate(prev: Option<(i32, f32, Vec3)>, slot: i32, pos: Vec3, now: f32) -> bool {
+    matches!(
+        prev,
+        Some((s, t, p)) if s == slot && now - t < HOOK_WINDOW && horiz_dist(p, pos) < HOOK_NEAR
+    )
+}
 
 /// Jump command = rising edge of the jump button while grounded.
 fn jump_rising(grounded: bool, prev: u16, next: u16) -> bool {
@@ -76,6 +159,9 @@ struct Bot {
     exp_dirty: bool,
     /// Experience length at the last save; a changed length marks dirty too.
     exp_saved_len: usize,
+    /// Latest cached listener eye position, refreshed once per frame from
+    /// the drive-loop snapshot: noise delivery never calls engine::players().
+    eye: Vec3,
     /// `false` after a failed tactics read: the file is never written
     /// until a successful load proves we are not clobbering good data.
     tac_ok: bool,
@@ -116,10 +202,12 @@ enum Ev {
         slot: i32,
         weapon: String,
     },
-    Sound {
+    Noise {
+        n: Noise,
+    },
+    Damage {
         slot: i32,
         pos: Vec3,
-        volume: f32,
     },
     Hear {
         slot: i32,
@@ -153,6 +241,21 @@ struct Server {
     next_debug: f32,
     debug: bool,
     last_now: Option<f32>,
+    /// Footfall trackers per live client slot, for synthesized Step/Jump.
+    steps: HashMap<i32, StepTrk>,
+    /// Last hook-routed noise (source, when, where), to drop replays of one
+    /// sound arriving through both the EmitSound and the event hook.
+    last_hook: Option<(i32, f32, Vec3)>,
+}
+
+/// Footfall tracker for one client slot, fed from per-frame snapshots.
+#[derive(Clone, Copy, Debug, Default)]
+struct StepTrk {
+    /// Position of the last footfall (or the prospective first one).
+    foot: Vec3,
+    /// Time of the last emitted footfall (cadence lower bound).
+    last: f32,
+    grounded: bool,
 }
 
 impl Server {
@@ -229,8 +332,7 @@ impl Server {
     }
 
     /// Pure population rule: bots exist while at least one real client
-    /// (watchers included) is online and at most one is actually playing,
-    /// never exceeding the smaller of the target and the capacity.
+    /// (watchers included) is online, never exceeding the effective target.
     fn population_decision(&self, players: &[Player]) -> Pop {
         Pop::decide(
             Self::real(&players),
@@ -304,6 +406,7 @@ impl Server {
             brain: Brain::default(),
             respawn_at: None,
             last_action: (0.0, 0.0, 0),
+            eye: Vec3::ZERO,
             jumps: 0,
             last_health: 100.0,
             kills: 0,
@@ -340,6 +443,7 @@ impl Server {
         let Some(pos) = self.bots.iter().position(|b| b.slot == slot) else {
             return;
         };
+        self.steps.remove(&slot);
         // Removal persists what the bot learned before its state is dropped.
         self.save_bot_experience(slot, true);
         let mut bot = self.bots.remove(pos);
@@ -367,13 +471,13 @@ impl Server {
         }
     }
 
-    /// Grow toward the target at one bot per second while a real client is
-    /// online and at most one of them is playing; kick owned bots immediately
-    /// when no real client is left or a second player joins, and trim
-    /// exactly the excess when capacity shrank under our feet (a
-    /// foreign fake squeezing into the reserve).
+    /// Grow toward the effective target at one bot per second while a real
+    /// client is online; kick owned bots (never foreign clients) when no
+    /// real client is left, and trim exactly the excess when the effective
+    /// target shrank (a second playing human, or a foreign fake squeezing
+    /// into the reserve). A shrink never kicks the whole roster to readd.
     fn manage_population(&mut self, now: f32, players: &[Player]) {
-        if Self::real(players) < REAL_MIN || Self::humans(players) > PLAYING_MAX {
+        if Self::real(players) < REAL_MIN {
             if !self.bots.is_empty() {
                 self.log("population changed: kicking bots");
                 self.clear_bots();
@@ -381,10 +485,11 @@ impl Server {
             return;
         }
         let max_clients = engine::max_clients().max(0) as usize;
-        let allowed = self
-            .config
-            .bot_count
-            .min(self.bot_capacity(players, max_clients));
+        let allowed = Pop::target_for(
+            Self::humans(players),
+            self.config.bot_count,
+            self.bot_capacity(players, max_clients),
+        );
         if self.bots.len() < allowed {
             if now >= self.next_join {
                 // Whether the spawn succeeds or the server is full,
@@ -393,14 +498,12 @@ impl Server {
                 self.next_join = now + JOIN_INTERVAL;
             }
         } else if self.bots.len() > allowed {
-            let excess = self.bots.len() - allowed;
-            self.log(&format!("capacity shrank: trimming {excess} bot(s)"));
-            for _ in 0..excess {
-                let Some(bot) = self.bots.iter().max_by_key(|b| b.slot) else {
-                    break;
-                };
-                let slot = bot.slot;
-                self.kick_bot(slot);
+            let excess = Pop::trim_slots(&self.bots, allowed);
+            if !excess.is_empty() {
+                self.log(&format!("target shrank: trimming {} bot(s)", excess.len()));
+                for slot in excess {
+                    self.kick_bot(slot);
+                }
             }
         }
     }
@@ -584,6 +687,7 @@ impl Server {
     }
 
     fn on_disconnect(&mut self, slot: i32) {
+        self.steps.remove(&slot);
         if let Some(pos) = self.bots.iter().position(|b| b.slot == slot) {
             self.save_bot_experience(slot, true);
             let mut bot = self.bots.remove(pos);
@@ -728,22 +832,79 @@ impl Server {
         }
     }
 
-    /// Genuine sounds are local: only bots within hearing distance become
-    /// aware, never the whole roster.
-    fn on_sound(&mut self, slot: i32, pos: Vec3, _volume: f32, now: f32) {
-        let players = engine::players();
+    /// Fan one noise out to every alive own bot except its source. Each
+    /// listener filters through its own cached eye and world geometry, so
+    /// no player snapshot or allocation happens per sound.
+    fn deliver(&mut self, n: Noise, now: f32) {
         for i in 0..self.bots.len() {
-            let bot_slot = self.bots[i].slot;
-            if bot_slot == slot {
+            if self.bots[i].slot == n.slot || !self.bots[i].alive() {
                 continue;
             }
-            let Some(p) = players.iter().find(|p| p.slot == bot_slot) else {
-                continue;
-            };
-            if (p.pos - pos).length() > HEAR_RADIUS {
+            let (eye, slot) = (self.bots[i].eye, self.bots[i].slot);
+            if n.audible(eye, &engine::World(slot)) {
+                self.bots[i].brain.noise(n, now);
+            }
+        }
+    }
+
+    /// Hook-routed player sound: drop replays of one sound arriving through
+    /// both the EmitSound and the event hook, then deliver.
+    fn on_noise(&mut self, n: Noise, now: f32) {
+        let dup = hook_duplicate(self.last_hook, n.slot, n.pos, now);
+        self.last_hook = Some((n.slot, now, n.pos));
+        if !dup {
+            self.deliver(n, now);
+        }
+    }
+
+    /// Damage feedback is routed to the victim only: the packet carries no
+    /// attacker identity (source slot 0), and origins within DAMAGE_NEAR of
+    /// the victim's eye are the bolt or blast at the victim itself — no
+    /// bearing to learn. Never delivered to anyone else.
+    fn on_damage(&mut self, slot: i32, pos: Vec3, now: f32) {
+        let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        if !self.bots[i].alive() || !damage_audible(self.bots[i].eye, pos) {
+            return;
+        }
+        self.bots[i].brain.noise(
+            Noise {
+                slot: 0,
+                pos,
+                kind: Kind::Damage,
+                volume: 1.0,
+            },
+            now,
+        );
+    }
+
+    /// Synthesize footfall sounds for every live client from the frame
+    /// snapshot (GoldSrc PM footsteps often never reach the plugin). All
+    /// filtering stays in `step_update`; delivery uses cached eyes.
+    fn synthesize_steps(&mut self, now: f32, players: &[Player]) {
+        // Trackers are bounded by max_clients and dropped on death, kick and
+        // disconnect; a stale entry for a departed slot is inert (never fed
+        // again), so no per-frame cross-product pruning is needed.
+        for p in players {
+            if !p.alive || p.spectator || p.proxy {
+                self.steps.remove(&p.slot);
                 continue;
             }
-            self.bots[i].brain.hear(pos, now);
+            let (kind, trk) = step_update(self.steps.get(&p.slot).copied(), p, now);
+            self.steps.insert(p.slot, trk);
+            if let Some(kind) = kind {
+                let volume = if kind == Kind::Jump { 1.0 } else { 0.8 };
+                self.deliver(
+                    Noise {
+                        slot: p.slot,
+                        pos: p.pos,
+                        kind,
+                        volume,
+                    },
+                    now,
+                );
+            }
         }
     }
 
@@ -752,14 +913,18 @@ impl Server {
             "pb_status" => {
                 let players = engine::players();
                 self.log(&format!(
-                    "status: map {} real {} playing {} clients {}/{} bots {}/{} target reserve {} chat {}",
+                    "status: map {} real {} playing {} clients {}/{} bots {} effective target {} reserve {} chat {}",
                     self.map,
                     Self::real(&players),
                     Self::humans(&players),
                     players.len(),
                     engine::max_clients(),
                     self.bots.len(),
-                    self.config.bot_count,
+                    Pop::target_for(
+                        Self::humans(&players),
+                        self.config.bot_count,
+                        self.bot_capacity(&players, engine::max_clients().max(0) as usize)
+                    ),
                     self.config.reserve_slots,
                     if self.chat_enabled() { "on" } else { "off" },
                 ));
@@ -790,9 +955,7 @@ impl Server {
                     }
                     Pop::Hold => self.log("bot count already at target"),
                     Pop::Kick => {
-                        self.log(
-                            "add refused: bots need a real client online and at most one playing",
-                        );
+                        self.log("add refused: bots need a real client online");
                     }
                 }
             }
@@ -964,7 +1127,8 @@ impl Server {
                 weapon,
             } => self.on_death(killer, victim, &weapon, now),
             Ev::Pickup { slot, weapon } => self.on_pickup(slot, &weapon, now),
-            Ev::Sound { slot, pos, volume } => self.on_sound(slot, pos, volume, now),
+            Ev::Noise { n } => self.on_noise(n, now),
+            Ev::Damage { slot, pos } => self.on_damage(slot, pos, now),
             Ev::Hear { slot, text } => self.on_hear(slot, &text, now),
             Ev::Disconnect { slot } => self.on_disconnect(slot),
         }
@@ -1141,6 +1305,8 @@ pub fn init() {
             next_ping_scan: 0.0,
             debug: false,
             last_now: None,
+            steps: HashMap::new(),
+            last_hook: None,
         });
     });
     engine::print(&format!("{LOG_PREFIX}initialized on {map}"));
@@ -1179,6 +1345,11 @@ fn run_frame(st: &mut Server) {
     // 3. Frame timing; spikes (loading hitches) skip brain work entirely.
     let dt = st.last_now.map_or(0.0, |t| now - t);
     st.last_now = Some(now);
+    // Footfalls come straight from this frame's snapshot (no extra
+    // engine::players call); skipped entirely on timing spikes like brains.
+    if dt > 0.0 && dt <= MAX_DT && !st.bots.is_empty() {
+        st.synthesize_steps(now, &players);
+    }
 
     // 4. Observe every live client (bots learn from human traffic too).
     for p in &players {
@@ -1217,6 +1388,8 @@ fn run_frame(st: &mut Server) {
         else {
             continue;
         };
+        // Fresh listener eye for noise delivery this frame.
+        st.bots[i].eye = me.eye;
         if me.alive {
             let slot = st.bots[i].slot;
             // HLDM respawned the client on its own: clear the pending tap.
@@ -1331,12 +1504,16 @@ pub fn cue(key: u64, position: Vec3, volume: f32) {
     });
 }
 
-pub fn sound(slot: i32, position: Vec3, volume: f32) {
-    with_state_or_queue(move || Ev::Sound {
-        slot,
-        pos: position,
-        volume,
-    });
+/// Player-emitted sound routed from the plugin hooks (EmitSound / events),
+/// already classified by the caller.
+pub fn noise(n: Noise) {
+    with_state_or_queue(move || Ev::Noise { n });
+}
+
+/// Damage feedback for one victim; routed to nobody else. `pos` is the
+/// damage origin (bearing source), filtered against the victim's eye.
+pub fn damage(slot: i32, pos: Vec3) {
+    with_state_or_queue(move || Ev::Damage { slot, pos });
 }
 
 pub fn command(name: &str) {
@@ -1347,27 +1524,44 @@ pub fn command(name: &str) {
 // --- population controller (pure, unit-tested) ---
 
 impl Pop {
+    /// Effective bot count: the configured target, except that two or more
+    /// playing humans retain exactly one ParaVibe; the live capacity (the
+    /// reserve kept for foreign clients) always bounds it from above.
+    pub fn target_for(playing: usize, target: usize, capacity: usize) -> usize {
+        (if playing >= 2 { 1 } else { target }).min(capacity)
+    }
+
     /// Pure rule shared by the frame loop and manual commands: bots exist
-    /// while at least one real client (watchers included) is online and at
-    /// most one of them is playing, never exceeding the smaller of the
-    /// configured target and the capacity (reserve kept for foreign
-    /// clients).
+    /// while at least one real client (watchers included) is online, never
+    /// exceeding the effective target.
     pub fn decide(real: usize, playing: usize, bots: usize, target: usize, capacity: usize) -> Pop {
-        if real < REAL_MIN || playing > PLAYING_MAX {
+        if real < REAL_MIN {
             return Pop::Kick;
         }
-        if bots < target.min(capacity) {
+        if bots < Pop::target_for(playing, target, capacity) {
             Pop::Add
         } else {
             Pop::Hold
         }
+    }
+
+    /// Owned slots to remove when the roster must shrink to `allowed`:
+    /// exactly the excess, highest slots first, never the whole roster.
+    pub fn trim_slots(bots: &[Bot], allowed: usize) -> Vec<i32> {
+        let excess = bots.len().saturating_sub(allowed);
+        let mut slots: Vec<i32> = bots.iter().map(|b| b.slot).collect();
+        slots.sort_unstable();
+        slots.reverse();
+        slots.truncate(excess);
+        slots
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Bot, Pop, RESPAWN_DELAY, STATE, Server, jump_rising, latency_target, smooth_latency,
+        Bot, HashMap, Kind, Pop, RESPAWN_DELAY, STATE, Server, jump_rising, latency_target,
+        smooth_latency,
     };
     use crate::brain::Brain;
     use crate::config::Config;
@@ -1406,6 +1600,7 @@ mod tests {
             brain: Brain::default(),
             respawn_at: if dead { Some(RESPAWN_DELAY) } else { None },
             last_action: (0.0, 0.0, 0),
+            eye: Vec3::ZERO,
             jumps: 0,
             last_health: 100.0,
             kills: 0,
@@ -1441,24 +1636,204 @@ mod tests {
             next_exp_save: 0.0,
             debug: false,
             last_now: None,
+            steps: HashMap::new(),
+            last_hook: None,
         }
+    }
+
+    fn runner(slot: i32) -> crate::world::Player {
+        crate::world::Player {
+            slot,
+            pos: Vec3::ZERO,
+            velocity: Vec3::new(250.0, 0.0, 0.0),
+            alive: true,
+            grounded: true,
+            ..crate::world::Player::default()
+        }
+    }
+
+    fn trk(foot: Vec3, last: f32, grounded: bool) -> Option<super::StepTrk> {
+        Some(super::StepTrk {
+            foot,
+            last,
+            grounded,
+        })
+    }
+
+    #[test]
+    fn steps_first_snapshot_and_ineligible_clients_are_silent() {
+        let p = runner(1);
+        // First sighting only sets the baseline.
+        assert_eq!(super::step_update(None, &p, 1.0).0, None);
+        // Crouch walk, water, ladder and death never stride.
+        for ducked_water_ladder_or_dead in [
+            |q: &mut crate::world::Player| q.ducked = true,
+            |q: &mut crate::world::Player| q.water = 1,
+            |q: &mut crate::world::Player| q.ladder = true,
+            |q: &mut crate::world::Player| q.alive = false,
+            |q: &mut crate::world::Player| q.spectator = true,
+        ] {
+            let mut q = p;
+            ducked_water_ladder_or_dead(&mut q);
+            let t = trk(p.pos, 0.0, true);
+            assert_eq!(
+                super::step_update(t, &q, 10.0).0,
+                None,
+                "ineligible client must stay silent"
+            );
+        }
+    }
+
+    #[test]
+    fn steps_running_accumulates_to_discrete_footfalls() {
+        let mut p = runner(1);
+        let t = trk(Vec3::ZERO, 0.0, true);
+        // 40 units into the stride: still silent, foot stays put.
+        p.pos = Vec3::new(40.0, 0.0, 0.0);
+        let (kind, t) = super::step_update(t, &p, 0.3);
+        assert_eq!(kind, None);
+        assert_eq!(t.foot, Vec3::ZERO);
+        // Stride completed past STEP_DIST: one Step at the footfall.
+        p.pos = Vec3::new(70.0, 0.0, 0.0);
+        let (kind, t) = super::step_update(Some(t), &p, 0.35);
+        assert_eq!(kind, Some(Kind::Step));
+        assert_eq!(t.foot, p.pos);
+        assert_eq!(t.last, 0.35);
+    }
+
+    #[test]
+    fn steps_cadence_gap_bounds_repeat_rate() {
+        let mut p = runner(1);
+        // Even a full stride within the minimum gap stays silent, and the
+        // stride keeps accumulating so the footfall lands when the gap opens.
+        let t = trk(Vec3::ZERO, 0.0, true);
+        p.pos = Vec3::new(100.0, 0.0, 0.0);
+        let (kind, t) = super::step_update(t, &p, 0.1);
+        assert_eq!(kind, None);
+        assert_eq!(t.foot, Vec3::ZERO);
+        let (kind, _) = super::step_update(Some(t), &p, 0.3);
+        assert_eq!(kind, Some(Kind::Step));
+    }
+
+    #[test]
+    fn steps_walking_and_stationary_never_emit() {
+        let mut p = runner(1);
+        p.velocity = Vec3::new(100.0, 0.0, 0.0); // walk speed
+        let t = trk(Vec3::ZERO, 0.0, true);
+        p.pos = Vec3::new(70.0, 0.0, 0.0);
+        let (kind, t) = super::step_update(t, &p, 1.0);
+        assert_eq!(kind, None);
+        // Quiet stretch resets the stride origin: no burst on take-off.
+        assert_eq!(t.foot, p.pos);
+        // Airborne (jump ascent) is not a footfall either.
+        let mut air = runner(1);
+        air.grounded = false;
+        air.velocity = Vec3::new(250.0, 0.0, 200.0);
+        air.pos = Vec3::new(140.0, 0.0, 20.0);
+        assert_eq!(super::step_update(Some(t), &air, 1.1).0, None);
+    }
+
+    #[test]
+    fn steps_landing_emits_jump_once() {
+        let mut p = runner(1);
+        p.pos = Vec3::new(10.0, 0.0, 0.0);
+        let t = trk(Vec3::ZERO, 0.0, false);
+        let (kind, t) = super::step_update(t, &p, 2.0);
+        assert_eq!(kind, Some(Kind::Jump));
+        // Grounded now; the very next frame is silent again.
+        assert!(t.grounded);
+        assert_eq!(super::step_update(Some(t), &p, 2.02).0, None);
+    }
+
+    #[test]
+    fn steps_teleport_resets_without_emitting() {
+        let mut p = runner(1);
+        p.pos = Vec3::new(400.0, 0.0, 0.0); // teleport hop
+        let (kind, t) = super::step_update(trk(Vec3::ZERO, 0.0, true), &p, 1.0);
+        assert_eq!(kind, None);
+        assert_eq!(t.foot, p.pos, "tracker re-baselined at the new spot");
+    }
+
+    #[test]
+    fn hook_replays_are_dropped_once() {
+        let prev = Some((1, 10.0, Vec3::new(0.0, 0.0, 0.0)));
+        // Same source, nearby origin, inside the window: replay.
+        assert!(super::hook_duplicate(
+            prev,
+            1,
+            Vec3::new(8.0, 0.0, 0.0),
+            10.05
+        ));
+        // Different source, stale window or distant origin: a fresh sound.
+        assert!(!super::hook_duplicate(prev, 2, Vec3::ZERO, 10.05));
+        assert!(!super::hook_duplicate(prev, 1, Vec3::ZERO, 10.2));
+        assert!(!super::hook_duplicate(
+            prev,
+            1,
+            Vec3::new(200.0, 0.0, 0.0),
+            10.05
+        ));
+        assert!(!super::hook_duplicate(None, 1, Vec3::ZERO, 10.05));
+    }
+
+    #[test]
+    fn damage_filter_uses_listener_eye_horizontally() {
+        let eye = Vec3::new(0.0, 0.0, 32.0);
+        // The bolt at the victim (same X/Y, any Z): ignored regardless of
+        // the eye height above it.
+        assert!(!super::damage_audible(eye, Vec3::new(3.0, 0.0, 0.0)));
+        assert!(!super::damage_audible(eye, Vec3::new(0.0, -10.0, 100.0)));
+        // A bearing 60 units out is learnable.
+        assert!(super::damage_audible(eye, Vec3::new(60.0, 0.0, 0.0)));
     }
 
     // (real, playing, bots, target, capacity); the classic solo case has
     // real == playing == the human count.
     #[test]
-    fn population_zero_or_many_playing_kicks() {
+    fn population_zero_real_kicks() {
         assert_eq!(Pop::decide(0, 0, 2, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(2, 2, 3, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(5, 5, 0, 3, 16), Pop::Kick);
     }
 
     #[test]
-    fn population_one_player_grows_to_target_then_holds() {
+    fn two_playing_humans_retain_exactly_one_bot() {
+        // The duel becomes a trio of one: add when none, hold at one.
+        assert_eq!(Pop::decide(2, 2, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(2, 2, 1, 3, 16), Pop::Hold);
+        // Many playing humans keep exactly one, capacity permitting.
+        assert_eq!(Pop::target_for(2, 3, 16), 1);
+        assert_eq!(Pop::target_for(5, 3, 16), 1);
+        // No reserve capacity: the retained bot may not exist either.
+        assert_eq!(Pop::decide(2, 2, 0, 3, 0), Pop::Hold);
+        assert_eq!(Pop::target_for(2, 3, 0), 0);
+    }
+
+    #[test]
+    fn watchers_and_solo_human_keep_configured_target() {
+        // Watchers-only sessions run the full roster.
+        assert_eq!(Pop::decide(3, 0, 1, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(3, 0, 3, 3, 16), Pop::Hold);
+        // Exactly one playing human: configured target, capacity-bounded.
         assert_eq!(Pop::decide(1, 1, 0, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 1, 2, 3, 16), Pop::Add);
         assert_eq!(Pop::decide(1, 1, 3, 3, 16), Pop::Hold);
-        assert_eq!(Pop::decide(1, 1, 4, 3, 16), Pop::Hold);
+        assert_eq!(Pop::target_for(1, 3, 2), 2);
+        // Spectators are never playing humans, however many watch.
+        assert_eq!(Pop::target_for(0, 3, 16), 3);
+    }
+
+    #[test]
+    fn trim_slots_removes_excess_highest_first() {
+        let slots = |v: &[i32]| -> Vec<i32> { v.iter().map(|&s| s).collect() };
+        let bots: Vec<Bot> = slots(&[2, 5, 7])
+            .iter()
+            .map(|&s| bot(s, 0, false))
+            .collect();
+        // 3 -> 1: exactly two excess bots, never the whole roster.
+        assert_eq!(Pop::trim_slots(&bots, 1), vec![7, 5]);
+        // At or under target: nothing to remove.
+        assert!(Pop::trim_slots(&bots, 3).is_empty());
+        assert!(Pop::trim_slots(&bots, 8).is_empty());
+        // Shrinking to zero trims everything.
+        assert_eq!(Pop::trim_slots(&bots, 0), vec![7, 5, 2]);
     }
 
     #[test]
@@ -1468,18 +1843,6 @@ mod tests {
         // Target clamps to capacity.
         assert_eq!(Pop::decide(1, 1, 1, 3, 2), Pop::Add);
         assert_eq!(Pop::decide(1, 1, 2, 3, 2), Pop::Hold);
-    }
-
-    #[test]
-    fn population_watchers_only_still_runs_bots() {
-        // Watchers are real clients but not playing: bots join and duel.
-        assert_eq!(Pop::decide(1, 0, 0, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(3, 0, 1, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(3, 1, 2, 3, 16), Pop::Add);
-        // ...but no real client at all means no bots.
-        assert_eq!(Pop::decide(0, 0, 1, 3, 16), Pop::Kick);
-        // A second playing human kicks them.
-        assert_eq!(Pop::decide(2, 2, 2, 3, 16), Pop::Kick);
     }
 
     #[test]
@@ -1534,13 +1897,21 @@ mod tests {
             Pop::decide(2, Server::humans(&two), 0, st.config.bot_count, 1),
             Pop::Add
         );
-        // A second playing human makes it two -> bots must be kicked.
+        // A second playing human makes it two -> exactly one bot retained.
         let full = [human(3), dead, observer(2)];
         assert_eq!(Server::humans(&full), 2);
         assert_eq!(Server::real(&full), 3);
         assert_eq!(
             Pop::decide(3, Server::humans(&full), 1, st.config.bot_count, 1),
-            Pop::Kick
+            Pop::Hold
+        );
+        assert_eq!(
+            Pop::target_for(
+                Server::humans(&full),
+                st.config.bot_count,
+                st.bot_capacity(&full, 4)
+            ),
+            0, // three clients plus the reserved slot
         );
         // Observer alone: watchers-only session keeps bots running.
         let alone = [observer(1)];

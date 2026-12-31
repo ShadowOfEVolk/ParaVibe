@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::combat::{self, Ammo, Combat, Target};
+use crate::hearing::{Contact, Hearing, Kind, Noise};
 use crate::movement::{Input as MoveInput, Motion, Movement};
 use crate::navigation::{Graph, Route};
 use crate::perception::Perception;
@@ -56,6 +57,12 @@ const CORNER_OFF: f32 = 38.0;
 const JUMP_ALIGN_DEG: f32 = 30.0;
 /// Longjump edges need a real run-up before the crouch-jump start.
 const LJ_MIN_SPEED: f32 = 240.0;
+/// Sound reaction window after delivery (seconds): turn and check, then resume.
+const REACT_TIME: f32 = 1.0;
+/// Incoming-hit bearing check window (seconds): a brief glance, not a chase.
+const REACT_DAMAGE_TIME: f32 = 0.5;
+/// Prediction lead for aiming at a heard contact (seconds).
+const HEARD_LEAD: f32 = 0.3;
 
 /// All fourteen HLDM weapons: (weapon id, classname, magazine size; -1 = none).
 /// Id 5 (chaingun) is reserved and never spawned.
@@ -113,6 +120,12 @@ fn recompose(yaw: f32, off: f32, forward: f32, side: f32) -> (f32, f32) {
     (wish.dot(fw), wish.dot(rt))
 }
 
+/// Predicted check position of a heard contact: last body center extrapolated
+/// along the sound-derived velocity.
+fn heard_aim(c: Contact) -> Vec3 {
+    c.pos + c.velocity * HEARD_LEAD
+}
+
 /// Direction -> GoldSrc view angles (pitch, yaw), pitch negative looking up.
 fn angles_from_dir(dir: Vec3) -> Vec2 {
     let len = dir.length();
@@ -157,8 +170,10 @@ pub struct Brain {
     pub(crate) latency_ms: f32,
     /// Bounded timed sight samples: (sample time, seen enemy or None).
     sight_buf: VecDeque<(f32, Option<Player>)>,
-    /// Sounds waiting out their latency: (deliver at, position).
-    sound_buf: VecDeque<(f32, Vec3)>,
+    /// Sounds waiting out their latency: (deliver at, noise).
+    sound_buf: VecDeque<(f32, Noise)>,
+    /// Per-slot sound memory fed on delivery (contact history, bearings).
+    hearing: Hearing,
     /// Tactical goal tag currently overriding strategy ("shelter", "ambush",
     /// "cover", ...), None while plain strategy goals drive us.
     tactical_tag: Option<&'static str>,
@@ -190,6 +205,7 @@ impl Default for Brain {
             latency_ms: 0.0,
             sight_buf: VecDeque::new(),
             sound_buf: VecDeque::new(),
+            hearing: Hearing::default(),
             tactical_tag: None,
             shot: None,
             hurt_latch: false,
@@ -201,20 +217,53 @@ impl Brain {
     /// Sound stimulus (footsteps, gunfire). Held until its latency elapses,
     /// then delivered to perception by `tick` — the bot reacts to sounds as
     /// late as it sees.
+    #[cfg(test)]
     pub fn hear(&mut self, pos: Vec3, now: f32) {
+        self.noise(
+            Noise {
+                slot: -1,
+                pos,
+                kind: Kind::Other,
+                volume: 1.0,
+            },
+            now,
+        );
+    }
+
+    /// Sound stimulus with full classification. Held until its latency
+    /// elapses, then delivered to `Hearing` (and perception) by `tick` —
+    /// the bot reacts to sounds as late as it sees. Loudness filtering is
+    /// the caller's job (server queues only audible noises).
+    pub fn noise(&mut self, n: Noise, now: f32) {
         let at = now + (self.latency_ms / 1000.0).min(LATENCY_MAX);
-        self.sound_buf.push_back((at, pos));
+        self.sound_buf.push_back((at, n));
         if self.sound_buf.len() > 64 {
             self.sound_buf.pop_front();
         }
     }
 
     /// Deliver every sound whose latency has elapsed.
-    fn flush_sounds(&mut self, now: f32) {
+    fn flush_sounds(&mut self, now: f32, holding: bool) {
         while self.sound_buf.front().map_or(false, |(at, _)| *at <= now) {
-            let (_, pos) = self.sound_buf.pop_front().unwrap();
-            self.perception.hear(pos, now);
+            let (_, n) = self.sound_buf.pop_front().unwrap();
+            self.hearing.push(n, now);
+            // Holding a perch: never abandon it for a sound. Hearing keeps
+            // the contact (we watch the last-heard spot), but the search
+            // layer stays quiet so the goal is not overwritten.
+            // A damage bearing is a view cue only: it must never become a
+            // perception hunt target (its position is not a real distance).
+            if !holding && n.kind != Kind::Damage {
+                self.perception.hear(n.pos, now);
+            }
         }
+    }
+
+    /// True while holding a firing perch in place (goal reached, no live target).
+    fn holding_perch(&self, me: &Player, now: f32) -> bool {
+        let engaged = now - self.last_seen_at <= COMBAT_MEMORY;
+        (matches!(self.intent(), "shelter" | "cover_reload")
+            || (!engaged && matches!(self.intent(), "position" | "ambush")))
+            && self.goal.map_or(false, |g| me.pos.distance(g) < 48.0)
     }
 
     /// Learned experience (read-only): firing positions, danger, visits.
@@ -259,6 +308,7 @@ impl Brain {
         self.tactics.reset_life();
         self.sight_buf.clear();
         self.sound_buf.clear();
+        self.hearing = Hearing::default();
         self.tactical_tag = None;
         self.shot = None;
         self.hurt_latch = false;
@@ -269,6 +319,9 @@ impl Brain {
     pub fn forget(&mut self, slot: i32) {
         self.perception.forget(slot);
         self.tactics.forget(slot);
+        self.hearing.forget(slot);
+        // A freed slot's noises still waiting out their latency are dropped too.
+        self.sound_buf.retain(|(_, n)| n.slot != slot);
         self.sight_buf
             .retain(|(_, e)| e.map_or(true, |e| e.slot != slot));
         self.shot = self.shot.filter(|(s, _)| *s != slot);
@@ -305,7 +358,21 @@ impl Brain {
         }
 
         // ---- vision: scan on the perception cadence, deliver on latency ----
-        self.flush_sounds(now);
+        let holding = self.holding_perch(me, now);
+        self.flush_sounds(now, holding);
+        // The one Hearing.contact call per tick: freshest delivered contact,
+        // aged by its own delivery stamp (`at`).
+        let contact = self.hearing.contact(now);
+        // Fresh-enough contact we turn to check (rear steps, jump, reload,
+        // shots, damage bearing) — a live visible fight outranks every sound.
+        let react = contact.filter(|c| {
+            now - c.at
+                <= if c.kind == Kind::Damage {
+                    REACT_DAMAGE_TIME
+                } else {
+                    REACT_TIME
+                }
+        });
         let delay = (self.latency_ms / 1000.0).min(LATENCY_MAX);
         if now - self.last_percept >= PERCEPTION_DT {
             self.last_percept = now;
@@ -455,10 +522,13 @@ impl Brain {
                 has_gauss: me.weapons & (1 << WID_GAUSS) != 0,
                 ammo: &self.ammo_buf,
                 target,
+                zoomed: me.zoomed,
+                heard: contact,
             },
             profile,
             geo,
         );
+        let fire_bits = crate::combat::IN_ATTACK | crate::combat::IN_ATTACK2;
         // Nonlethal hit feedback: the server confirms kills only, so a
         // visible victim's hurt animation right after our own shot counts as
         // a hit (rising edge only; hidden health is never read).
@@ -486,9 +556,7 @@ impl Brain {
         // Holding a learned firing position: stand and scan the view around
         // the arrival heading until the strategy drops the goal. No jumping,
         // no re-pathing — just a slow natural look-around.
-        let holding = (matches!(self.intent(), "shelter" | "cover_reload")
-            || (!engaged && matches!(self.intent(), "position" | "ambush")))
-            && self.goal.map_or(false, |g| me.pos.distance(g) < 48.0);
+        let holding = self.holding_perch(me, now);
         if holding {
             if self.scan_center.is_nan() {
                 self.scan_center = me.yaw;
@@ -496,15 +564,39 @@ impl Brain {
         } else {
             self.scan_center = f32::NAN;
         }
-        let watch = if holding && self.intent() == "position" {
+        // Holding a perch: instead of the alternating overlook targets, watch
+        // the likely exit — the last heard spot — while a contact is fresh.
+        let watch = if let Some(c) = react.filter(|_| holding) {
+            Some(angles_from_dir(heard_aim(c) - me.eye))
+        } else if holding && self.intent() == "position" {
             self.strategy
                 .watch(now)
                 .map(|p| angles_from_dir(p - me.eye))
         } else {
             None
         };
-        let desired_yaw = if engaged {
+        // Combat owns the view when the enemy is actually visible, when it
+        // tracks a heard enemy (Attack::tracking_sound), while old combat
+        // memory is engaged and nothing fresher demands a check, and while
+        // the gauss is actually charging/firing.
+        let gauss_firing = me.active == WID_GAUSS && atk.buttons & fire_bits != 0;
+        let combat_view = self.visible.is_some()
+            || atk.tracking_sound
+            || (engaged && react.is_none())
+            || gauss_firing;
+        // Fresh damage bearing: real yaw from our current position toward the
+        // hit — bypasses stale combat memory, but turns at the same smooth
+        // clamp as every other sound reaction. Only while blind.
+        let dmg = react.filter(|c| c.kind == Kind::Damage && !engaged);
+        let desired_yaw = if combat_view {
             atk.angles.y
+        } else if let Some(c) = dmg {
+            angles_from_dir(Vec3::new(c.pos.x - me.pos.x, c.pos.y - me.pos.y, 0.0)).y
+        } else if let Some(c) = react {
+            // Turn and check the predicted position; facing there throttles
+            // any retreat in progress (no running away from sounds).
+            let aim = heard_aim(c);
+            angles_from_dir(Vec3::new(aim.x - me.pos.x, aim.y - me.pos.y, 0.0)).y
         } else if let Some(view) = watch {
             view.y + 6.0 * (now * 1.5).sin()
         } else if holding {
@@ -519,11 +611,15 @@ impl Brain {
         };
         // Smooth dt-limited turn outside combat (wrap-aware ±180°). Combat
         // and ladders keep the exact yaw: aim and ladder grabs can't wait.
-        let face_yaw = if engaged || me.ladder {
+        let face_yaw = if combat_view || me.ladder {
             desired_yaw
         } else {
             let err = (desired_yaw - me.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let max = if watch.is_some() { 120.0 } else { TURN_RATE } * dt;
+            let max = if watch.is_some() && react.is_none() {
+                120.0
+            } else {
+                TURN_RATE
+            } * dt;
             me.yaw + err.clamp(-max, max)
         };
         let motion = if holding {
@@ -557,7 +653,10 @@ impl Brain {
                 } else {
                     self.visible.as_ref().map(|e| e.pos)
                 },
-                gauss_ready: self.gauss_ready(me),
+                // Never charge a movement gauss jump mid-fight or while
+                // checking a heard contact: gate it before the step so the
+                // movement aborts any charge already in progress.
+                gauss_ready: self.gauss_ready(me) && !combat_view && react.is_none(),
                 longjump: me.longjump,
             };
             let mut m = self.movement.step(&input, geo);
@@ -626,12 +725,21 @@ impl Brain {
         // floor point, fire bits are exclusively the brain's, IN_ATTACK is
         // never sent, IN_ATTACK2 is held through the charge and dropped on
         // the IN_JUMP release frame (the engine fires the released shot).
-        let fire_bits = crate::combat::IN_ATTACK | crate::combat::IN_ATTACK2;
         let gauss_jump = me.active == WID_GAUSS && motion.aim.is_some();
+        let gauss_ang = if gauss_jump {
+            Some(angles_from_dir(motion.aim.unwrap() - me.eye))
+        } else {
+            None
+        };
         // Active corner view while moving: peek toward the side with more
         // clearance ahead of the path. View only — the wish move is
         // re-decomposed onto the path below, motion never rotates away.
-        let corner = if !engaged && !holding && !me.ladder && me.water == 0 && motion.aim.is_none()
+        let corner = if !combat_view
+            && !holding
+            && !me.ladder
+            && me.water == 0
+            && motion.aim.is_none()
+            && react.is_none()
         {
             self.corner_offset(me, dest, geo, now)
         } else {
@@ -648,7 +756,7 @@ impl Brain {
         };
         // ---- assemble the action ----
         let mut a = Action::default();
-        a.angles = if engaged {
+        a.angles = if combat_view {
             Vec3::new(atk.angles.x, atk.angles.y, 0.0)
         } else if holding {
             let pitch = watch.map_or(0.0, |view| view.x);
@@ -659,7 +767,7 @@ impl Brain {
                 0.0,
             )
         } else {
-            // Nobody in sight: face where we actually walk (a moving bot adds
+            // Nobody visible: face where we actually walk (a moving bot adds
             // the corner peek); a standing bot keeps a neutral view instead of
             // staring at roam waypoints.
             let v = Vec3::new(me.velocity.x, me.velocity.y, 0.0);
@@ -670,9 +778,12 @@ impl Brain {
                 Vec3::new(0.0, view_yaw, 0.0)
             }
         };
-        // Corner view changes only the command angles: re-decompose the wish
-        // move so the body still travels along the intended path.
-        let (walk_f, walk_s) = if view_yaw != face_yaw {
+        // Corner view (or a gauss-jump aim yaw) changes only the command
+        // angles: re-decompose the wish move so the body still travels along
+        // the intended path instead of rotating with the view.
+        let (walk_f, walk_s) = if let Some(ga) = gauss_ang {
+            recompose(face_yaw, ga.y - face_yaw, motion.forward, motion.side)
+        } else if view_yaw != face_yaw {
             recompose(face_yaw, view_yaw - face_yaw, motion.forward, motion.side)
         } else {
             (motion.forward, motion.side)
@@ -683,8 +794,7 @@ impl Brain {
         a.buttons = motion.buttons | atk.buttons;
         a.selection = atk.selection;
         if gauss_jump {
-            let point = motion.aim.unwrap();
-            let ang = angles_from_dir(point - me.eye);
+            let ang = gauss_ang.unwrap();
             a.angles = Vec3::new(ang.x, ang.y, 0.0);
             a.buttons &= !fire_bits;
             a.buttons |= if motion.buttons & crate::movement::IN_JUMP != 0 {
@@ -739,7 +849,11 @@ impl Brain {
     }
 
     fn gauss_ready(&self, me: &Player) -> bool {
-        me.weapons & (1 << WID_GAUSS) != 0 && me.ammo[GAUSS_AMMO_SLOT] >= 10
+        // The gauss secondary only fires from the gauss itself: a held
+        // crossbow or other weapon must never be "ready" for a recoil jump.
+        me.active == WID_GAUSS
+            && me.weapons & (1 << WID_GAUSS) != 0
+            && me.ammo[GAUSS_AMMO_SLOT] >= 10
     }
 
     /// True while a beam from our eye to the enemy's LAST SEEN point is clear.

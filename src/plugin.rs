@@ -22,6 +22,7 @@ use xash3d_ffi::server::{
 };
 
 use crate::engine;
+use crate::hearing::{Kind, Noise};
 use crate::server;
 
 // ---------------------------------------------------------------------------
@@ -539,6 +540,7 @@ fn fill_dll_table(t: *mut DLL_FUNCTIONS) {
         (*t).pfnServerDeactivate = Some(h_server_deactivate);
         (*t).pfnStartFrame = Some(h_start_frame);
         (*t).pfnClientDisconnect = Some(h_client_disconnect);
+        (*t).pfnTouch = Some(h_touch);
     }
 }
 
@@ -600,6 +602,24 @@ unsafe extern "C" fn h_cmd_args() -> *const c_char {
 // ---------------------------------------------------------------------------
 // Engine-func interception: user messages, sounds.
 // ---------------------------------------------------------------------------
+
+/// Pre-hook for pfnTouch: crossbow bolt impact. The touching pair is
+/// (bolt, player) in either order depending on the dispatch direction; the
+/// bolt's bearing comes from the engine, never an owner/attacker lookup.
+unsafe extern "C" fn h_touch(touched: *mut edict_t, other: *mut edict_t) {
+    let mres = guard(|| {
+        for (player, projectile) in [(other, touched), (touched, other)] {
+            let slot = client_slot(player);
+            if slot > 0 {
+                if let Some(bearing) = engine::bolt_bearing(projectile) {
+                    server::damage(slot, bearing);
+                }
+            }
+        }
+        MRES_IGNORED
+    });
+    set_mres(mres);
+}
 
 unsafe extern "C" fn h_message_begin(
     msg_dest: c_int,
@@ -702,6 +722,17 @@ unsafe extern "C" fn h_write_string(sz: *const c_char) {
     set_mres(mres);
 }
 
+/// Slot for a real client edict, else 0. Clamping to max_clients keeps world
+/// entities that reuse low edict indexes from being mistaken for players.
+fn client_slot(e: *const edict_t) -> i32 {
+    let slot = if e.is_null() { 0 } else { engine::index(e) };
+    if (1..=MAX_SLOT as i32).contains(&slot) && slot <= engine::max_clients() {
+        slot
+    } else {
+        0
+    }
+}
+
 unsafe extern "C" fn h_emit_sound(
     entity: *mut edict_t,
     channel: c_int,
@@ -713,33 +744,45 @@ unsafe extern "C" fn h_emit_sound(
 ) {
     let mres = guard(|| {
         let _ = (channel, attenuation, f_flags, pitch);
-        if !entity.is_null() {
-            let slot = engine::index(entity);
-            // SAFETY: edict from the engine, server thread; field read only.
-            let pos: Vec3 = unsafe { (*entity).v.origin };
-            if (1..=MAX_SLOT as i32).contains(&slot) {
-                // Ordinary player sound: per-player hearing, unchanged.
-                server::sound(slot, pos, volume);
-            } else if let Some(key) = sample_key(sample) {
+        if entity.is_null() || volume <= 0.0 {
+            // Silent / stop-sound emission: nothing to hear.
+            return MRES_IGNORED;
+        }
+        // SAFETY: edict from the engine, server thread; field read only.
+        let pos: Vec3 = unsafe { (*entity).v.origin };
+        let slot = client_slot(entity);
+        with_sample(sample, |bytes| {
+            // "…stop…" loop samples are channel-flush noise, not cues.
+            if bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"stop")) {
+                return;
+            }
+            if slot > 0 {
+                server::noise(Noise {
+                    slot,
+                    pos,
+                    kind: Kind::classify(bytes),
+                    volume,
+                });
+            } else {
                 // World/brush emitters (doors, buttons, worldspawn): hearing
                 // cue keyed by the stable sample hash; no path is ever stored.
-                server::cue(key, pos, volume);
+                server::cue(hash(bytes), pos, volume);
             }
-        }
+        });
         MRES_IGNORED
     });
     set_mres(mres);
 }
 
-/// Stable FNV-1a 64 over the sample's raw bytes (never the path itself);
-/// `None` for null/empty samples.
-fn sample_key(sample: *const c_char) -> Option<u64> {
+/// Run `f` on the sample's raw bytes (never the path itself); `None` for
+/// null/empty samples.
+fn with_sample<R>(sample: *const c_char, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     if sample.is_null() {
         return None;
     }
     // SAFETY: engine-owned NUL-terminated sample name, read-only.
     let bytes = unsafe { CStr::from_ptr(sample) }.to_bytes();
-    (!bytes.is_empty()).then(|| hash(bytes))
+    (!bytes.is_empty()).then(|| f(bytes))
 }
 
 /// pfnEmitAmbientSound (ambient_generic & co): always a non-player world
@@ -755,12 +798,10 @@ unsafe extern "C" fn h_emit_ambient_sound(
     _pitch: c_int,
 ) {
     let mres = guard(|| {
-        if let Some(key) = sample_key(sample) {
-            if !pos.is_null() {
-                // SAFETY: engine passes 3 readable floats for ambient sounds.
-                let origin = unsafe { Vec3::from_array([*pos, *pos.add(1), *pos.add(2)]) };
-                server::cue(key, origin, volume);
-            }
+        if !pos.is_null() {
+            // SAFETY: engine passes 3 readable floats for ambient sounds.
+            let origin = unsafe { Vec3::from_array([*pos, *pos.add(1), *pos.add(2)]) };
+            with_sample(sample, |bytes| server::cue(hash(bytes), origin, volume));
         }
         MRES_IGNORED
     });
@@ -801,23 +842,32 @@ unsafe extern "C" fn h_playback_event(
             event_index,
             delay,
             angles,
+            fparam1,
             fparam2,
             iparam1,
             iparam2,
             bparam1,
             bparam2,
         );
-        let slot = if invoker.is_null() {
-            0
-        } else {
-            engine::index(invoker)
-        };
-        if (1..=MAX_SLOT as i32).contains(&slot) {
+        let slot = client_slot(invoker);
+        if slot > 0 {
             // SAFETY: invoker from the engine, server thread; field read only.
             let fallback: Vec3 = unsafe { (*invoker).v.origin };
             // SAFETY: origin points at 3 floats or is null (HLSDK g_vecZero case).
             let pos: Vec3 = unsafe { audible_origin(origin, fallback) };
-            server::sound(slot, pos, fparam1);
+            // fparam1/fparam2 are event payload, not loudness: the weapon comes
+            // from the inventory, events with an unknown active weapon are not
+            // attributable shots and are skipped. Playback events carry no
+            // volume field; report full loudness.
+            let wid = inventory(slot).0;
+            if wid > 0 {
+                server::noise(Noise {
+                    slot,
+                    pos,
+                    kind: Kind::Shot(wid),
+                    volume: 1.0,
+                });
+            }
         }
         MRES_IGNORED
     });
@@ -879,6 +929,22 @@ impl Reader<'_> {
     }
 }
 
+/// HLDM "Damage" payload: BYTE armor-saved, BYTE health-taken, LONG damage
+/// type, then the damage origin as three coords (v*8 as i16 LE, our WriteCoord
+/// encoding). Returns whether the hurt latch should arm, and the origin when
+/// the hit came from a nonzero external source (fall/world damage reports a
+/// zero origin and no bearing).
+fn parse_damage(bytes: &[u8]) -> (bool, Option<Vec3>) {
+    let latched = bytes.len() >= 2 && (bytes[0] != 0 || bytes[1] != 0);
+    let origin = if bytes.len() >= 12 {
+        let c = |o: usize| i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 8.0;
+        let v = Vec3::new(c(6), c(8), c(10));
+        (v != Vec3::ZERO).then_some(v)
+    } else {
+        None
+    };
+    (latched, origin)
+}
 /// Parse one captured user message and apply it. Never calls into `server`
 /// while holding the table borrow.
 fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
@@ -971,10 +1037,16 @@ fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
             server::death(killer, victim, &weapon);
         }
         M_DAMAGE => {
-            // HUD damage-type updates may carry no new damage.
-            if valid_slot && bytes.len() >= 2 && (bytes[0] != 0 || bytes[1] != 0) {
-                let now = engine::time();
-                tbl(|t| t.hurt[slot as usize] = now + HURT_LATCH);
+            let (latched, origin) = parse_damage(bytes);
+            if valid_slot {
+                if latched {
+                    let now = engine::time();
+                    tbl(|t| t.hurt[slot as usize] = now + HURT_LATCH);
+                }
+                if let Some(pos) = origin {
+                    // Bearing only: the message never names the attacker.
+                    server::damage(slot, pos);
+                }
             }
         }
         M_SAYTEXT => {
@@ -1026,6 +1098,34 @@ mod tests {
         // Out-of-range slots never latch.
         assert!(!hurt_feedback(0));
         assert!(!hurt_feedback(33));
+    }
+
+    #[test]
+    fn damage_coords_and_zero_bytes() {
+        let c = |v: f32| (v * 8.0) as i16; // WriteCoord encoding
+        let mut b = vec![5u8, 20]; // save, take
+        b.extend_from_slice(&7i32.to_le_bytes()); // damage type (unused here)
+        b.extend_from_slice(&c(512.0).to_le_bytes());
+        b.extend_from_slice(&c(-256.125).to_le_bytes());
+        b.extend_from_slice(&c(0.5).to_le_bytes());
+        let (latched, origin) = parse_damage(&b);
+        assert!(latched);
+        assert_eq!(origin, Some(Vec3::new(512.0, -256.125, 0.5)));
+
+        // Zero bytes: no damage, no latch, no bearing.
+        let (latched, origin) = parse_damage(&[0, 0, 7, 0, 0, 0]);
+        assert!(!latched);
+        assert_eq!(origin, None);
+
+        // Positive damage at a zero origin (fall / world) carries no bearing.
+        let (latched, origin) = parse_damage(&[0, 30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(latched);
+        assert_eq!(origin, None);
+
+        // Truncated coords: latch still arms, no bearing.
+        let (latched, origin) = parse_damage(&[3, 3]);
+        assert!(latched);
+        assert_eq!(origin, None);
     }
 
     #[test]

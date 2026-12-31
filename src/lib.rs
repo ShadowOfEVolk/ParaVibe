@@ -8,6 +8,7 @@ mod dialogue;
 mod engine;
 mod experience;
 mod gauss;
+mod hearing;
 mod mechanics;
 mod movement;
 mod navigation;
