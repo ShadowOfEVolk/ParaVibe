@@ -20,6 +20,16 @@ pub trait Geometry {
     }
     fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace;
     fn hazardous(&self, point: Vec3) -> bool;
+    fn unsafe_path(&self, from: Vec3, to: Vec3) -> bool {
+        liquid_path(from, to, |p| self.hazardous(p))
+    }
+}
+
+/// Point contents cannot be swept like a solid hull. Sample the walk up to
+/// and including the destination, not the starting point we need to leave.
+pub(crate) fn liquid_path(from: Vec3, to: Vec3, mut hazardous: impl FnMut(Vec3) -> bool) -> bool {
+    let steps = (from.distance(to) / 16.0).ceil().max(1.0) as usize;
+    (1..steps).any(|i| hazardous(from.lerp(to, i as f32 / steps as f32))) || hazardous(to)
 }
 
 /// Bot personality parsed from characters.cfg.

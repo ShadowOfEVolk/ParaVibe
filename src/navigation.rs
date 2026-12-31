@@ -1,9 +1,9 @@
 //! Learned navigation, in the spirit of Parabot's map graph.
 //!
 //! `Graph` observes where players and bots actually walk (`observe`), builds a
-//! graph of navpoints connected by verified edges, remembers damage spots
-//! (`danger`) and answers "where do I walk next" through `Route::steer`
-//! (A* weighted by distance, danger and jump flags). The graph persists to a
+//! graph of navpoints connected by verified edges and answers "where do I
+//! walk next" through `Route::steer` (A* weighted by distance and jump
+//! flags). The graph persists to a
 //! line-based text file that tolerates corruption. When the graph is empty or
 //! unusable, `steer` falls back to trace-based exploration.
 //!
@@ -14,12 +14,10 @@
 //!   become edges (flagged longjump when the gap exceeds ~170 units).
 //!   Grounded -> airborne -> grounded traces learn jump edges (FLAG_JUMP,
 //!   FLAG_LONGJUMP when the gap needs a longjump) from two or more observed
-//!   traversals of the same arc; teleports, ladders and dangerous landings
+//!   traversals of the same arc; teleports, ladders and hazardous landings
 //!   are rejected. `Route::jump_request` / `Route::jump_is_longjump` tell
 //!   the brain when the route's next segment needs a jump.
 //! - `graph.forget(slot)` — drop a slot's tracker.
-//! - `graph.danger(pos, damage, now)` — damage memory (decays in ~2 min);
-//!   match-local, never persisted (server time resets between matches).
 //! - `graph.save(path)` / `Graph::load(path)` — atomic text persistence of
 //!   nodes and edges (written to `path.tmp`, then renamed); corrupt or
 //!   truncated records are skipped on load.
@@ -28,9 +26,12 @@
 //!   roams the least-visited frontier nodes, keeping a committed target and
 //!   continuing the current heading (no purposeless U-turns); stuck bots drop
 //!   the blocking edge and sidestep; an empty/unusable graph falls back to
-//!   trace exploration. `route.steer_with_experience(..., &experience)`
-//!   layers the bot's persistent personal danger onto route costs and roam
-//!   target choice; plain `steer` routes without it.
+//!   trace exploration. `route.steer_with_experience(..., &experience)` is
+//!   the same routing with the experience handle for roam activity
+//!   preference; plain `steer` roams without it. Route segments are lazily
+//!   validated against `Geometry::unsafe_path` (lava, active trigger_hurt)
+//!   one segment per steer call: an unsafe walking edge is dropped and the
+//!   route replanned, while learned jump arcs over hazards stay usable.
 
 use std::cell::RefCell;
 /// Total order for floats so A* can use them as binary-heap keys.
@@ -95,15 +96,6 @@ const WAYPOINT_REACH_SQ: f32 = 40.0 * 40.0;
 /// Seconds without progress before a bot counts as stuck.
 const STUCK_TIME: f32 = 1.5;
 const STUCK_MOVE_SQ: f32 = 16.0 * 16.0;
-/// Damage memory fully decays after this many seconds.
-const DANGER_DECAY: f32 = 120.0;
-/// Stored danger saturates here: a long fight marks a spot as hot but never
-/// lets it grow without bound (roam and A* treat the excess identically).
-const DANGER_CAP: f32 = 100.0;
-/// Roam risk penalty at (and above) the old veto threshold of 25 danger:
-/// small and capped, so a hurt zone loses only to comparably stale safe
-/// alternatives — never a hard blacklist.
-const ROAM_RISK_PENALTY: f32 = 35.0;
 /// Roam bonus for a spot with own witnessed fight activity (0..1): patrol
 /// gravitates to busy areas over dead ones at equal staleness.
 const ROAM_ACTIVITY_BONUS: f32 = 50.0;
@@ -182,7 +174,7 @@ fn cell(p: Vec3) -> (i32, i32, i32) {
 }
 
 /// Coarse spatial bucket for roam-level decisions (escape loops, spread
-/// simultaneous destinations): far coarser than the danger `cell` grid.
+/// simultaneous destinations): far coarser than the `cell` grid.
 fn district(p: Vec3) -> (i32, i32, i32) {
     (
         (p.x / DISTRICT).floor() as i32,
@@ -239,8 +231,6 @@ pub struct Graph {
     /// route steering (a shared &Graph) can drop edges it finds broken.
     adj: RefCell<HashMap<u32, Vec<u32>>>,
     edges: RefCell<HashMap<(u32, u32), Edge>>,
-    /// Damage memory per cell: (accumulated damage, time of last hit).
-    danger: HashMap<(i32, i32, i32), (f32, f32)>,
     slots: HashMap<i32, SlotState>,
     /// Observed traversals per arc (takeoff, landing): a jump edge is only
     /// trusted after JUMP_MIN_EVIDENCE distinct traversals. Bounded, and
@@ -359,14 +349,9 @@ impl Graph {
         if dh < JUMP_MIN_GAP || dh > JUMP_MAX_GAP {
             return false;
         }
-        // No jump climbs more than a crouch-jump, and both ends plus the
-        // landing must be safe: void/hazard endpoints and remembered damage
-        // spots are not shortcuts.
-        if pos.z - air.pos.z > JUMP_MAX_RISE
-            || geo.hazardous(takeoff)
-            || geo.hazardous(pos)
-            || self.danger_at(takeoff, now) + self.danger_at(pos, now) > 25.0
-        {
+        // No jump climbs more than a crouch-jump, and both ends must be
+        // safe: void/hazard endpoints are not shortcuts.
+        if pos.z - air.pos.z > JUMP_MAX_RISE || geo.hazardous(takeoff) || geo.hazardous(pos) {
             return false;
         }
         let key = (air.node, landing);
@@ -474,30 +459,6 @@ impl Graph {
         self.slots.remove(&slot);
     }
 
-    /// Remember damage taken at `pos`. Decays over [`DANGER_DECAY`] seconds.
-    pub fn danger(&mut self, pos: Vec3, damage: f32, now: f32) {
-        if damage <= 0.0 {
-            return;
-        }
-        let e = self.danger.entry(cell(pos)).or_insert((0.0, now));
-        // Decay what is already stored over the elapsed time before adding,
-        // then cap: repeated hits in one fight saturate instead of piling up.
-        let age = (now - e.1).max(0.0);
-        e.0 = (e.0 * (1.0 - age / DANGER_DECAY).max(0.0) + damage).min(DANGER_CAP);
-        e.1 = now;
-    }
-
-    /// Danger at `pos` at time `now`, linearly decayed to zero.
-    fn danger_at(&self, pos: Vec3, now: f32) -> f32 {
-        match self.danger.get(&cell(pos)) {
-            Some(&(d, t)) => {
-                let age = (now - t).max(0.0);
-                d * (1.0 - age / DANGER_DECAY).max(0.0)
-            }
-            None => 0.0,
-        }
-    }
-
     /// Node closest to `pos`, or None when the graph is empty.
     fn nearest_node(&self, pos: Vec3) -> Option<u32> {
         let mut best: Option<(f32, u32)> = None;
@@ -510,23 +471,10 @@ impl Graph {
         best.map(|(_, id)| id)
     }
 
-    /// A* from `start` to `goal`, cost = distance amplified by node danger,
-    /// longjump edges skipped unless `allow_longjump`.
-    #[cfg(test)]
-    fn astar(&self, start: u32, goal: u32, allow_longjump: bool, now: f32) -> Option<Vec<u32>> {
-        self.astar_with(start, goal, allow_longjump, now, None)
-    }
-
-    /// A* with an optional personal danger map layered onto the transient
-    /// graph danger: both scale edge cost the same way (capped each).
-    fn astar_with(
-        &self,
-        start: u32,
-        goal: u32,
-        allow_longjump: bool,
-        now: f32,
-        xp: Option<&crate::experience::Experience>,
-    ) -> Option<Vec<u32>> {
+    /// A* from `start` to `goal`, cost = distance; longjump edges skipped
+    /// unless `allow_longjump`. Hazard avoidance is not priced here: the
+    /// route validates its next segment lazily (see `Route`).
+    fn astar(&self, start: u32, goal: u32, allow_longjump: bool) -> Option<Vec<u32>> {
         if start == goal {
             return Some(vec![start, goal]);
         }
@@ -559,11 +507,7 @@ impl Graph {
                     Some(e) if allow_longjump || e.flags & FLAG_LONGJUMP == 0 => e,
                     _ => continue,
                 };
-                let p = self.nodes[next as usize].pos;
-                let personal = xp.map_or(0.0, |x| x.danger(p));
-                let dmul =
-                    1.0 + (self.danger_at(p, now) / 25.0).min(4.0) + (personal / 25.0).min(4.0);
-                let ng = g + edge.cost * dmul;
+                let ng = g + edge.cost;
                 if ng < *dist.get(&next).unwrap_or(&f32::INFINITY) {
                     dist.insert(next, ng);
                     came.insert(next, n);
@@ -676,7 +620,7 @@ impl Graph {
                     let flags = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                     edge_rows.push((a, b, cost, flags));
                 }
-                _ => {} // unknown or corrupt line: skip (danger is match-local)
+                _ => {} // unknown or corrupt line: skip
             }
         }
         if !header_ok {
@@ -1138,12 +1082,9 @@ impl Route {
         if let Some(g) = goal {
             let d = g - pos;
             let flat = Vec3::new(d.x, d.y, 0.0);
-            let mid = pos + flat * 0.5;
             if flat.length_squared() <= DIRECT_GOAL_DIST * DIRECT_GOAL_DIST
                 && geo.hull(pos, g, false).fraction >= 0.95
-                && !geo.hazardous(g)
-                && experience.danger(g) < 25.0
-                && experience.danger(mid) < 25.0
+                && !geo.unsafe_path(pos, g)
             {
                 self.clear_path();
                 return g;
@@ -1211,7 +1152,7 @@ impl Route {
                 self.clear_path();
                 return self.explore(pos, goal, longjump, now, geo);
             }
-            match graph.astar_with(start, target, longjump, now, Some(experience)) {
+            match graph.astar(start, target, longjump) {
                 Some(p) => {
                     self.path = p;
                     self.idx = 0;
@@ -1255,11 +1196,33 @@ impl Route {
             i if i >= 1 && i < self.path.len() => Some((self.path[i - 1], self.path[i])),
             _ => None,
         };
-        if let Some((takeoff, landing)) = seg {
-            if graph.nodes[takeoff as usize].pos.distance_squared(pos)
+        // Lazy hazard validation: check only the segment being crossed, one
+        // unsafe_path call per steer. An unsafe walking segment (lava, an
+        // active trigger_hurt, including on loaded graphs) drops the edge
+        // and the route; learned jump arcs over hazards are never checked.
+        if let Some((from, to)) = seg {
+            let edge_jump = graph
+                .edges
+                .borrow()
+                .get(&(from, to))
+                .is_some_and(|e| e.flags & FLAG_JUMP != 0);
+            let landing = graph.nodes[to as usize].pos;
+            let unsafe_leg = if edge_jump {
+                geo.hazardous(landing)
+            } else {
+                geo.unsafe_path(pos, landing)
+            };
+            if unsafe_leg {
+                if self.idx > 0 {
+                    graph.remove_edge(from, to);
+                }
+                self.clear_path();
+                return self.explore(pos, goal, longjump, now, geo);
+            }
+            if graph.nodes[from as usize].pos.distance_squared(pos)
                 <= JUMP_REQUEST_DIST * JUMP_REQUEST_DIST
             {
-                if let Some(e) = graph.edges.borrow().get(&(takeoff, landing)) {
+                if let Some(e) = graph.edges.borrow().get(&(from, to)) {
                     if e.flags & FLAG_JUMP != 0 {
                         self.jump_pending = true;
                         self.jump_lj = e.flags & FLAG_LONGJUMP != 0;
@@ -1271,11 +1234,7 @@ impl Route {
             self.clear_path();
             // Direct run at the goal when the route is done.
             return match goal {
-                Some(g)
-                    if geo.hull(pos, g, false).fraction >= 0.95
-                        && !geo.hazardous(g)
-                        && experience.danger(g) < 25.0 =>
-                {
+                Some(g) if geo.hull(pos, g, false).fraction >= 0.95 && !geo.unsafe_path(pos, g) => {
                     g
                 }
                 _ => self.explore(pos, goal, longjump, now, geo),
@@ -1304,9 +1263,7 @@ impl Graph {
     }
 
     /// Frontier roam target: linked, stale (least-recently-visited first),
-    /// optionally skipping a known-unreachable node. Danger is a capped
-    /// moderate penalty, never a veto: a recently hurt zone stays reachable
-    /// when no comparably stale alternative exists. District-level shading
+    /// optionally skipping a known-unreachable node. District-level shading
     /// escapes a paced-in
     /// room even when the per-node radius misses it, distant stale districts
     /// get a proportionate bonus, and reversing through a known corridor is
@@ -1327,7 +1284,7 @@ impl Graph {
     ) -> Option<u32> {
         // Mark everything reachable from `exclude` along actual directed
         // edges (longjump gated): only those can ever be roam targets, and
-        // the expensive danger lookups below run for this set alone.
+        // the expensive scoring below runs for this set alone.
         let adj = self.adj.borrow();
         let edges = self.edges.borrow();
         reach.epoch = reach.epoch.wrapping_add(1);
@@ -1379,8 +1336,8 @@ impl Graph {
         let mut best: Option<(f32, u32)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
             let id = i as u32;
-            // Cheap reachability/blacklist filters first; danger and
-            // personal-history checks only for plausible candidates.
+            // Cheap reachability/blacklist filters first; personal-history
+            // checks only for plausible candidates.
             if reach.mark[i] != epoch || id == exclude || skip.contains(&id) {
                 continue;
             }
@@ -1392,10 +1349,6 @@ impl Graph {
             // Bounded staleness: prior-session timestamps must not swamp
             // the direction and personal-history terms below.
             let mut s = age.clamp(0.0, ROAM_STALE_CAP);
-            // Soft risk: dangerous is penalized, not excluded; the cap keeps
-            // a recent death from permanently blacklisting a zone.
-            let risk = self.danger_at(n.pos, now) + xp.map_or(0.0, |x| x.danger(n.pos));
-            s -= ROAM_RISK_PENALTY * (risk / 25.0).min(1.0);
             // Witnessed-fight activity makes a zone attractive for patrol.
             s += ROAM_ACTIVITY_BONUS * xp.map_or(0.0, |x| x.activity(n.pos, now));
             let u = n.pos - from;
@@ -1684,23 +1637,6 @@ mod tests {
     }
 
     #[test]
-    fn a_star_avoids_danger() {
-        let mut g = Graph::default();
-        // Two branches to the goal B: the direct one through the dangerous
-        // node M, and a longer safe detour through C.
-        let a = Vec3::new(0.0, 0.0, 0.0);
-        let m = Vec3::new(100.0, 0.0, 0.0);
-        let b = Vec3::new(200.0, 0.0, 0.0);
-        let c = Vec3::new(100.0, 100.0, 0.0);
-        walk(&mut g, 1, 0.0, &[a, m, b], &Flat);
-        walk(&mut g, 2, 3.0, &[a, c], &Flat);
-        walk(&mut g, 2, 5.0, &[c, b], &Flat);
-        g.danger(m, 100.0, 0.0);
-        let path = g.astar(0, 2, false, 0.5).unwrap();
-        assert_eq!(path, vec![0, 3, 2], "detour through the safe node");
-    }
-
-    #[test]
     fn longjump_edges_skipped_when_not_allowed() {
         let mut g = Graph::default();
         walk(
@@ -1710,8 +1646,8 @@ mod tests {
             &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 0.0, 0.0)],
             &Flat,
         );
-        assert!(g.astar(0, 1, false, 0.0).is_none());
-        assert!(g.astar(0, 1, true, 0.0).is_some());
+        assert!(g.astar(0, 1, false).is_none());
+        assert!(g.astar(0, 1, true).is_some());
     }
 
     #[test]
@@ -1881,7 +1817,7 @@ mod tests {
         );
         assert_eq!(g.edges.borrow().len(), 2, "edges touching prefix dropped");
         assert_eq!(
-            g.astar(0, 2, false, 0.0).unwrap(),
+            g.astar(0, 2, false).unwrap(),
             vec![0, 1, 2],
             "suffix ids remapped densely and routable"
         );
@@ -1920,7 +1856,7 @@ mod tests {
             2,
             "only edges into the hole dropped"
         );
-        assert_eq!(g.astar(0, 3, false, 0.0).unwrap(), vec![0, 1, 3]);
+        assert_eq!(g.astar(0, 3, false).unwrap(), vec![0, 1, 3]);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1941,7 +1877,6 @@ mod tests {
             ],
             &Flat,
         );
-        g.danger(Vec3::new(200.0, 0.0, 0.0), 40.0, 3.0);
         g.save(&path).unwrap();
         let g2 = Graph::load(&path).unwrap();
         assert_eq!(g2.len(), 3);
@@ -1951,8 +1886,6 @@ mod tests {
             assert!((loaded.last_visit - saved.last_visit).abs() < 0.006);
         }
         assert_eq!(g2.edges.borrow().len(), g.edges.borrow().len());
-        // Damage memory is match-local: never persisted, always empty on load.
-        assert_eq!(g2.danger_at(Vec3::new(200.0, 0.0, 0.0), 3.0), 0.0);
         let _ = std::fs::remove_file(&path);
 
         // Corrupted: garbage tail and a chopped middle line must still load.
@@ -2044,7 +1977,7 @@ mod tests {
         assert_eq!(flags & FLAG_JUMP, FLAG_JUMP);
         assert_eq!(flags & FLAG_LONGJUMP, 0);
         // Ordinary jumps are usable without the longjump capability.
-        assert!(g.astar(0, 1, false, 3.0).is_some());
+        assert!(g.astar(0, 1, false).is_some());
     }
 
     #[test]
@@ -2185,17 +2118,182 @@ mod tests {
 
     #[test]
     fn dangerous_landing_is_never_a_jump_edge() {
-        let geo = Ledge {
-            x: 100.0,
+        // Ledge whose gap floor is lava spanning the landing spot.
+        let geo = LavaLedge {
+            lo: 140.0,
+            hi: 160.0,
+            top: 100.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        jump_over_lava(&mut g, 1, a, b, 1.0, &geo);
+        jump_over_lava(&mut g, 2, a, b, 3.0, &geo);
+        assert!(g.edges.borrow().is_empty(), "hazardous landing rejected");
+    }
+
+    /// Open hulls everywhere, but a lava pool `lo < x < hi` wide and
+    /// `|y| < 80` deep. Walking edges across the pool get learned (hull is
+    /// clear, endpoints safe) exactly like stale edges on loaded graphs;
+    /// route-time lazy validation via `unsafe_path` must reject them, while
+    /// a wide southern detour stays safe.
+    struct LavaStrip {
+        lo: f32,
+        hi: f32,
+    }
+    impl Geometry for LavaStrip {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            Flat.trace(from, to)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace {
+            Flat.hull(from, to, duck)
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            point.x > self.lo && point.x < self.hi && point.y.abs() < 80.0
+        }
+    }
+
+    /// Solid ledge across `lo < x < hi` below `top`, with lava in the gap
+    /// (hazardous anywhere inside the band): jump arcs clear the top, so
+    /// they are learnable even though the straight hull and the gap floor
+    /// are deadly.
+    struct LavaLedge {
+        lo: f32,
+        hi: f32,
+        top: f32,
+    }
+    impl Geometry for LavaLedge {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            if (from.x < self.hi) != (to.x < self.hi) {
+                let t = (self.lo - from.x) / (to.x - from.x);
+                let z = from.z + (to.z - from.z) * t;
+                if z < self.top {
+                    return Trace {
+                        fraction: t,
+                        end: from + (to - from) * t,
+                        normal: Vec3::X,
+                        start_solid: false,
+                        all_solid: false,
+                        hit: 1,
+                    };
+                }
+            }
+            Flat.hull(from, to, false)
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            point.x > self.lo && point.x < self.hi
+        }
+    }
+
+    /// One grounded -> airborne -> grounded traversal over an open gap with
+    /// lava underneath, from `a` to `b`, starting grounded at `a`.
+    fn jump_over_lava(g: &mut Graph, slot: i32, a: Vec3, b: Vec3, t0: f32, geo: &LavaLedge) {
+        let mid = (a + b) * 0.5 + Vec3::new(0.0, 0.0, 40.0);
+        g.observe(slot, a, true, false, t0, geo);
+        g.observe(slot, mid, false, false, t0 + 0.3, geo);
+        g.observe(slot, b, true, false, t0 + 0.6, geo);
+    }
+
+    #[test]
+    fn route_rejects_unsafe_walking_edges_and_detours() {
+        let geo = LavaStrip { lo: 40.0, hi: 60.0 };
+        let mut g = Graph::default();
+        // Direct corridor crosses the lava strip (edges learned: open hulls,
+        // safe endpoints — like loaded graphs); a southern detour avoids it.
+        walk(
+            &mut g,
+            1,
+            0.0,
+            &[
+                Vec3::ZERO,
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(200.0, 0.0, 0.0),
+            ],
+            &geo,
+        );
+        walk(
+            &mut g,
+            2,
+            3.0,
+            &[Vec3::ZERO, Vec3::new(100.0, -200.0, 0.0)],
+            &geo,
+        );
+        walk(
+            &mut g,
+            2,
+            5.0,
+            &[Vec3::new(100.0, -200.0, 0.0), Vec3::new(200.0, 0.0, 0.0)],
+            &geo,
+        );
+        assert!(g.edges.borrow().contains_key(&(0, 1)));
+        let mut r = Route::default();
+        let goal = Vec3::new(250.0, 0.0, 0.0);
+        let mut now = 0.0;
+        let mut pos = Vec3::ZERO;
+        let mut reached = false;
+        for _ in 0..40 {
+            now += 0.2;
+            let wpt = r.steer(&g, pos, Some(goal), false, now, &geo);
+            let dir = (wpt - pos).normalize();
+            pos += dir * 80.0;
+            reached |= pos.distance_squared(goal) < 60.0 * 60.0;
+        }
+        assert!(
+            !g.edges.borrow().contains_key(&(0, 1)),
+            "unsafe walking edge dropped at route time"
+        );
+        assert!(reached, "bot detoured around the lava to the goal");
+        // Loaded-graph shape: a walking edge inserted without observation is
+        // rejected the same way on its first route validation.
+        let mut g2 = Graph::default();
+        let a = g2.node_or_create(Vec3::ZERO, 0.0);
+        let b = g2.node_or_create(Vec3::new(100.0, 0.0, 0.0), 0.0);
+        g2.add_edge(a, b, 0);
+        let mut r2 = Route::default();
+        r2.steer(
+            &g2,
+            Vec3::ZERO,
+            Some(Vec3::new(150.0, 0.0, 0.0)),
+            false,
+            0.0,
+            &geo,
+        );
+        assert!(
+            g2.edges.borrow().is_empty(),
+            "loaded unsafe walking edge dropped on first validation"
+        );
+    }
+
+    #[test]
+    fn jump_edges_over_hazards_stay_usable() {
+        let geo = LavaLedge {
+            lo: 40.0,
+            hi: 60.0,
             top: 64.0,
         };
         let a = Vec3::ZERO;
         let b = Vec3::new(150.0, 0.0, 48.0);
         let mut g = Graph::default();
-        g.danger(b, 100.0, 0.0);
-        jump_over(&mut g, 1, a, b, 1.0, &geo);
-        jump_over(&mut g, 2, a, b, 3.0, &geo);
-        assert!(g.edges.borrow().is_empty(), "hurt landing spot rejected");
+        jump_over_lava(&mut g, 1, a, b, 0.0, &geo);
+        jump_over_lava(&mut g, 2, a, b, 2.0, &geo);
+        assert_eq!(
+            g.edges.borrow()[&(0, 1)].flags & FLAG_JUMP,
+            FLAG_JUMP,
+            "jump arc over lava learned"
+        );
+        let mut r = Route::default();
+        r.steer(&g, a, Some(b), false, 10.0, &geo);
+        assert!(
+            g.edges.borrow().contains_key(&(0, 1)),
+            "jump segment is not hazard-validated like a walking edge"
+        );
+        assert!(
+            r.jump_request(),
+            "route over the lava keeps the jump request"
+        );
     }
 
     #[test]
@@ -2218,7 +2316,7 @@ mod tests {
             FLAG_JUMP | FLAG_LONGJUMP,
             "jump + LJ flags persist"
         );
-        assert!(g2.astar(0, 1, true, 0.0).is_some(), "routable after load");
+        assert!(g2.astar(0, 1, true).is_some(), "routable after load");
         let _ = std::fs::remove_file(&path);
 
         // Backwards compatibility: a legacy file with plain flags loads as
@@ -2530,7 +2628,7 @@ mod tests {
         let last = g.nearest_node(Vec3::new(2.7 * 99.0, 0.0, 0.0)).unwrap();
         assert_ne!(first, last);
         assert!(
-            g.astar(first, last, false, now).is_some(),
+            g.astar(first, last, false).is_some(),
             "A* connects the walked path end to end"
         );
 
@@ -2648,110 +2746,6 @@ mod tests {
             "A* recompute capped at 5/s, ran {} times in 2s",
             r.astar_calls
         );
-    }
-
-    #[test]
-    fn personal_danger_redirects_one_profile_but_not_the_other() {
-        let mut g = Graph::default();
-        // Straight corridor (ids 0..=8, 160u hops) with the middle stretch
-        // (ids 3..=5) personally hurt, plus a southern detour arc (ids 9..=14)
-        // around it. Hazard memory spreads over ~128u cells, so the detour
-        // keeps >150u clearance from every hurt spot while every edge stays
-        // at walkable range (no longjump edges). The goal is placed past the
-        // corridor end so the direct-run shortcut cannot bypass routing.
-        let corr: Vec<Vec3> = (0..9)
-            .map(|i| Vec3::new(160.0 * i as f32, 0.0, 0.0))
-            .collect();
-        let det = [
-            Vec3::new(340.0, -160.0, 0.0),
-            Vec3::new(420.0, -280.0, 0.0),
-            Vec3::new(560.0, -320.0, 0.0),
-            Vec3::new(700.0, -320.0, 0.0),
-            Vec3::new(820.0, -280.0, 0.0),
-            Vec3::new(940.0, -160.0, 0.0),
-        ];
-        walk(&mut g, 1, 0.0, &corr, &Flat);
-        walk(&mut g, 2, 3.0, &[corr[2], det[0]], &Flat);
-        walk(&mut g, 2, 5.0, &[det[0], det[1]], &Flat);
-        walk(&mut g, 2, 7.0, &[det[1], det[2]], &Flat);
-        walk(&mut g, 2, 9.0, &[det[2], det[3]], &Flat);
-        walk(&mut g, 2, 11.0, &[det[3], det[4]], &Flat);
-        walk(&mut g, 2, 13.0, &[det[4], det[5]], &Flat);
-        walk(&mut g, 2, 15.0, &[det[5], corr[6]], &Flat);
-        let mut scared = crate::experience::Experience::default();
-        for m in &corr[3..=5] {
-            scared.hurt(*m, 100.0);
-            scared.hurt(*m, 100.0);
-        }
-        let calm = crate::experience::Experience::default();
-        let mut rs = Route::default();
-        let mut rc = Route::default();
-        let now = 20.0;
-        rs.steer_with_experience(
-            &g,
-            corr[0],
-            Some(Vec3::new(1400.0, 0.0, 0.0)),
-            false,
-            now,
-            &Flat,
-            &scared,
-        );
-        rc.steer_with_experience(
-            &g,
-            corr[0],
-            Some(Vec3::new(1400.0, 0.0, 0.0)),
-            false,
-            now,
-            &Flat,
-            &calm,
-        );
-        assert!(
-            rs.path.contains(&9) && !rs.path.contains(&4),
-            "scared profile detours around the personally hurt corridor"
-        );
-        assert!(
-            rc.path.contains(&4),
-            "calm profile keeps the direct corridor"
-        );
-    }
-
-    #[test]
-    fn roam_avoids_personally_dangerous_node_and_turns_forward() {
-        let mut g = Graph::default();
-        // West-east corridor learned long ago; a clean branch north. The
-        // hurt spot sits on the east node itself: hazard memory spreads over
-        // ~128u cells, so the east node filters out as dangerous while the
-        // north branch (212u away) stays below the danger threshold.
-        walk(
-            &mut g,
-            1,
-            0.0,
-            &[
-                Vec3::new(-160.0, 0.0, 0.0),
-                Vec3::ZERO,
-                Vec3::new(160.0, 0.0, 0.0),
-            ],
-            &Flat,
-        );
-        walk(
-            &mut g,
-            2,
-            1.0,
-            &[Vec3::ZERO, Vec3::new(0.0, 140.0, 0.0)],
-            &Flat,
-        );
-        let now = 300.0; // all visits stale
-        let mut xp = crate::experience::Experience::default();
-        xp.hurt(Vec3::new(160.0, 0.0, 0.0), 100.0);
-        let mut r = Route::default();
-        r.momentum = Vec3::X; // approaching the junction heading east
-        let wp = r.steer_with_experience(&g, Vec3::ZERO, None, false, now, &Flat, &xp);
-        assert_eq!(
-            r.roam_target,
-            Some(3),
-            "frontier north branch chosen over the hurt east node and the stale west one"
-        );
-        assert!(wp.y > 0.0, "waypoint leads to the north branch");
     }
 
     #[test]
@@ -3030,27 +3024,6 @@ mod tests {
         }
         g.nodes[0].last_visit = 0.0;
         g
-    }
-
-    #[test]
-    fn recent_death_does_not_blacklist_only_remote_zone() {
-        let mut g = Graph::default();
-        walk(
-            &mut g,
-            1,
-            0.0,
-            &[Vec3::ZERO, Vec3::new(150.0, 0.0, 0.0)],
-            &Flat,
-        );
-        // Bot died here seconds ago: the zone is hot but the only reachable
-        // stale spot on this branch — roam must still pick it.
-        g.danger(g.nodes[1].pos, 100.0, 99.0);
-        let mut r = Route::default();
-        assert_eq!(
-            pick(&g, &mut r, false),
-            Some(1),
-            "soft risk penalty, never a hard danger veto"
-        );
     }
 
     #[test]

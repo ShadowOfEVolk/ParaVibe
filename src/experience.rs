@@ -381,8 +381,6 @@ impl Experience {
         }
         let cell = self.touch(cell_key(pos, CELL), pos, self.clock);
         cell.danger = (cell.danger + amount.clamp(0.0, 100.0) * 0.5).min(100.0);
-        // Getting shot here means this spot is exposed, not a good vantage.
-        cell.vantage *= 0.9;
         self.witness(pos, self.clock); // we personally got hurt here
     }
 
@@ -431,6 +429,7 @@ impl Experience {
     }
 
     /// Danger at a point: own damage history in the local 3x3x3 cells, 0..100.
+    #[cfg(test)]
     pub(crate) fn danger(&self, pos: Vec3) -> f32 {
         if !finite(pos) {
             return 100.0;
@@ -487,9 +486,8 @@ impl Experience {
     ) -> Option<(Vec3, f32)> {
         let aggression = f32::from(profile.aggression).clamp(1.0, 10.0);
         // Hold (low aggression): quiet vantages worth watching. Intercept:
-        // overlook cells over travel corridors, danger tolerated.
+        // overlook cells over travel corridors; hot fight spots stay fair game.
         let hold = (10.0 - aggression) / 9.0;
-        let w_danger = 0.3 + hold * 0.6;
         let w_vantage = 1.0 + hold * 2.0;
         let mut w_traffic = 1.0 + (1.0 - hold) * 2.0;
         // Character tuning on top of the aggression stance.
@@ -525,7 +523,7 @@ impl Experience {
             }
             let hold_mult = 1.0 - (cell.empty_seconds / EMPTY_LIMIT_S).clamp(0.0, 1.0) * 0.7;
             let dist = me.pos.distance(cell.pos);
-            // Staleness discounts every bonus alike; penalties stay absolute.
+            // Staleness discounts every bonus alike.
             let mut score = 30.0
                 + raw * 6.0
                 + hold_mult
@@ -560,7 +558,6 @@ impl Experience {
                     sightline = (len / 512.0).min(4.0) * lean;
                 }
             }
-            score -= self.danger(cell.pos) * w_danger;
             score -= dist * 0.04;
             score += hold_mult * (elev01 * w_vantage * 3.0 + sightline * w_vantage * 2.0);
             if !score.is_finite() || score < MIN_SCORE {
@@ -780,13 +777,12 @@ impl Experience {
         // persisted, so reloading starts from the decayed value (no double
         // decay) and re-anchors on the first real simulation time.
         let persisted = |c: &Cell| -> f32 { self.danger_now(c) };
-        // Storage budget: rank by value minus danger cost, keep the strongest.
+        // Keep productive positions even when they are contested.
         let mut kept: Vec<(&(i32, i32, i32), &Cell)> = self.cells.iter().collect();
         if kept.len() > MAX_CELLS {
             kept.sort_by(|a, b| {
-                let w = |c: &Cell| c.value() - c.danger * 0.5;
-                w(b.1)
-                    .partial_cmp(&w(a.1))
+                b.1.value()
+                    .partial_cmp(&a.1.value())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             kept.truncate(MAX_CELLS);
@@ -1050,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn hurt_penalty_raises_danger_and_discounts() {
+    fn hurt_records_danger_without_discounting_goals() {
         let mut x = Experience::default();
         let spot = Vec3::new(0.0, 0.0, 0.0);
         x.kill(spot);
@@ -1065,7 +1061,10 @@ mod tests {
             .best(&me(Vec3::ZERO), &profile(5), &[], &OpenGeo)
             .unwrap()
             .1;
-        assert!(hurt < clean, "danger must discount the goal");
+        assert!(
+            (hurt - clean).abs() < 1e-3,
+            "damage taken must not discount the goal: {clean} -> {hurt}"
+        );
         assert_eq!(x.danger(Vec3::new(5000.0, 0.0, 0.0)), 0.0);
     }
 

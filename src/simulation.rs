@@ -1091,8 +1091,8 @@ fn bench_duel_2000_ticks() {
 }
 
 // ---------------------------------------------------------------------------
-// Experience-driven goals: learned firing positions, personal danger,
-// per-life reset, and smooth non-combat turning.
+// Experience-driven goals: learned firing positions, personal damage
+// memory (recorded, no longer a goal veto), per-life reset, smooth turning.
 // ---------------------------------------------------------------------------
 
 /// 100 Hz drive loop with a static body, measuring emitted commands. The
@@ -1217,23 +1217,27 @@ fn reverse_goal_turns_smoothly_at_100hz() {
 }
 
 #[test]
-fn repeated_hurts_on_own_position_raise_danger_and_push_goal_away() {
+fn hot_spot_keeps_attracting_despite_repeated_hurts() {
     let mut brain = Brain::default();
     let mut now = 50.0;
     let spot = Vec3::new(500.0, 0.0, 0.0);
     let mut bot = me(0, spot);
-    // Opponents repeatedly kill us at our own position.
-    for _ in 0..6 {
+    // A hot spot: we scored kills here and opponents repeatedly hurt us here.
+    for _ in 0..4 {
+        brain.experience_mut().kill(spot);
+        brain
+            .experience_mut()
+            .sight(spot, Vec3::new(900.0, 0.0, 0.0), now);
         brain.experience_mut().hurt(spot, 60.0);
     }
     run(&mut brain, &mut bot, &[], &[], &mut now, 100); // ~1.5 s of visiting it
     let danger = brain.experience().danger(spot);
-    assert!(danger > 50.0, "danger at punished spot: {danger}");
+    assert!(danger > 50.0, "danger at hurt spot: {danger}");
+    // Damage taken no longer vetoes the goal: the hot spot stays attractive.
     let goal = brain.goal;
     assert!(
-        goal.map_or(true, |g| g.distance(spot) > 128.0),
-        "goal {:?} still sits on the punished spot",
-        goal
+        goal.is_some_and(|g| g.distance(spot) <= 128.0),
+        "goal {goal:?} fled the hot spot after repeated hurts"
     );
 }
 

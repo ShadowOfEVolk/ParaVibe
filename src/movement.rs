@@ -24,6 +24,7 @@ const GRAVITY: f32 = 800.0;
 const PIT_DEPTH: f32 = 60.0; // drop deeper than this counts as a pit
 const PROBE_EXTRA: f32 = 24.0; // look this far beyond the next frame's travel
 const HOT_LOOKAHEAD: f32 = 56.0; // stop this far before hazardous floors
+const STEP_MARGIN: f32 = 0.1; // hazard check covers 100 ms beyond the next frame's step
 const GAP_STEP: f32 = 8.0; // resolution of the gap width scan
 const GAP_SCAN: f32 = 640.0; // furthest gap width we measure
 const EDGE_HOLD: f32 = 1.5; // seconds at a gap edge before picking a side route
@@ -308,22 +309,51 @@ impl Movement {
                     self.dodge_t -= DODGE_PERIOD;
                     self.dodge_dir = -self.dodge_dir;
                 }
-                m.side = self.dodge_dir * input.max_speed;
-                m.buttons |= if m.side > 0.0 {
-                    IN_MOVERIGHT
-                } else {
-                    IN_MOVELEFT
-                };
-                m.forward = if tdist < 150.0 {
+                let mut side = self.dodge_dir * input.max_speed;
+                let mut fwd = if tdist < 150.0 {
                     -input.max_speed * 0.5
                 } else if tdist > 350.0 {
                     input.max_speed * 0.5
                 } else {
                     0.0
                 };
-                m.buttons |= if m.forward > 0.0 {
+                // Ground combat movement must not steer into lava/hot floors.
+                // Already standing in one? Keep the plan: any step is escape.
+                if input.on_ground && !geo.hazardous(input.pos) {
+                    let (sin, cos) = input.yaw.to_radians().sin_cos();
+                    let fw = Vec3::new(cos, sin, 0.0);
+                    let rt = Vec3::new(sin, -cos, 0.0);
+                    let len = dt + STEP_MARGIN;
+                    if side != 0.0 && geo.unsafe_path(input.pos, input.pos + rt * (side * len)) {
+                        self.dodge_dir = -self.dodge_dir;
+                        side = self.dodge_dir * input.max_speed;
+                        if geo.unsafe_path(input.pos, input.pos + rt * (side * len)) {
+                            side = 0.0; // pitted in on both sides: stop strafing
+                        }
+                    }
+                    if fwd != 0.0
+                        && (geo.unsafe_path(input.pos, input.pos + fw * (fwd * len))
+                            || (side != 0.0
+                                && geo.unsafe_path(
+                                    input.pos,
+                                    input.pos + (fw * fwd + rt * side) * len,
+                                )))
+                    {
+                        fwd = 0.0; // closing in/backing off runs into a hazard: hold range
+                    }
+                }
+                m.side = side;
+                m.buttons |= if side > 0.0 {
+                    IN_MOVERIGHT
+                } else if side < 0.0 {
+                    IN_MOVELEFT
+                } else {
+                    0
+                };
+                m.forward = fwd;
+                m.buttons |= if fwd > 0.0 {
                     IN_FORWARD
-                } else if m.forward < 0.0 {
+                } else if fwd < 0.0 {
                     IN_BACK
                 } else {
                     0
@@ -362,10 +392,33 @@ impl Movement {
         speed: f32,
         m: &mut Motion,
     ) {
+        // Standing in lava/slime or a hot trigger: nothing left to protect.
+        // Head straight for the destination so the bot can walk out.
+        if geo.hazardous(input.pos) {
+            let (f, s) = body_move(dir, input.yaw, input.max_speed);
+            m.forward = f;
+            m.side = s;
+            m.buttons |= if f > 0.0 {
+                IN_FORWARD
+            } else if f < 0.0 {
+                IN_BACK
+            } else {
+                0
+            };
+            m.buttons |= if s > 0.0 {
+                IN_MOVERIGHT
+            } else if s < 0.0 {
+                IN_MOVELEFT
+            } else {
+                0
+            };
+            return;
+        }
         let probe = input.pos + dir * (speed * input.dt + PROBE_EXTRA);
         // Hot floor ahead (within reaction distance): hold here, never walk into it.
+        // unsafe_path samples the whole short step, thin strips included.
         if geo.hazardous(input.pos + dir * (speed * input.dt + HOT_LOOKAHEAD))
-            || geo.hazardous(probe)
+            || geo.unsafe_path(input.pos, probe)
         {
             return;
         }
@@ -872,6 +925,94 @@ mod tests {
         fn hazardous(&self, p: Vec3) -> bool {
             self.hazards.iter().any(|&(x0, x1)| p.x >= x0 && p.x <= x1)
         }
+        fn unsafe_path(&self, from: Vec3, to: Vec3) -> bool {
+            // The test world's trigger volumes are infinite strips along Y.
+            self.hazards
+                .iter()
+                .any(|&(lo, hi)| from.x.min(to.x) <= hi && from.x.max(to.x) >= lo)
+        }
+    }
+
+    #[test]
+    fn thin_hazard_strip_between_samples_stops_the_bot() {
+        // A strip narrower than the 16-unit unsafe_path step, missed by both
+        // endpoint checks (probe and hot lookahead), still stops the walk.
+        let geo = Mock {
+            hazards: vec![(154.0, 158.0)],
+            ..Mock::flat()
+        };
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(150.0, 0.0, 0.0),
+            Vec3::new(250.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert_eq!(m.forward, 0.0, "thin strip on the step: hold");
+    }
+
+    #[test]
+    fn standing_in_hazard_walks_out() {
+        // Inside the lava the gates lift: head for the destination (escape).
+        let geo = Mock {
+            hazards: vec![(200.0, 300.0)],
+            ..Mock::flat()
+        };
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(250.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(
+            m.forward > 0.0 && has(&m, IN_FORWARD),
+            "escape beats caution"
+        );
+    }
+
+    #[test]
+    fn combat_strafe_flips_away_from_lava() {
+        // Yaw 90 faces +y; +side then strafes +x, into the strip. The strafe
+        // must flip to the safe side instead of steering in.
+        let geo = Mock {
+            hazards: vec![(20.0, 200.0)],
+            ..Mock::flat()
+        };
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            90.0,
+        );
+        inp.threat = Some(Vec3::new(0.0, 250.0, 0.0));
+        let m = mv.step(&inp, &geo);
+        assert!(m.side < 0.0, "strafe flips to the safe side");
+        assert!(!has(&m, IN_MOVERIGHT));
+    }
+
+    #[test]
+    fn combat_close_in_never_runs_into_lava() {
+        // Far threat: the range control closes in (+forward, +x at yaw 0).
+        // The strip on the way zeroes the forward drive, strafe survives.
+        let geo = Mock {
+            hazards: vec![(10.0, 200.0)],
+            ..Mock::flat()
+        };
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.threat = Some(Vec3::new(450.0, 0.0, 0.0));
+        let m = mv.step(&inp, &geo);
+        assert_eq!(m.forward, 0.0, "closing in is blocked by the hazard");
+        assert!(m.side != 0.0, "strafe still dodges");
     }
 
     fn input(pos: Vec3, vel: Vec3, dest: Vec3, yaw: f32) -> Input {

@@ -88,7 +88,7 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | [Perception](src/perception.rs) | Field of view and sight traces gate visual contact. Sounds, last sightings and frequently visited places guide a search after contact breaks. |
 | [Hearing](src/hearing.rs) | Footsteps, jumps, reloads and gunfire draw attention even from behind. Volume, range and intervening walls affect audibility. Running strides and landings are estimated from movement when the engine doesn't report them. A hit can give a bearing without identifying the attacker. |
 | [Decisions](src/strategy.rs) | A bot weighs fighting, retreating, investigating and finding equipment. Short commitments keep it from reversing direction every frame. |
-| [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. On patrol, each bot prefers reachable areas it hasn't visited recently. Nearby supplies and threats can still draw it back. |
+| [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers map hazards, required equipment and blocked paths. On patrol, each bot prefers reachable areas it hasn't visited recently. Nearby supplies and threats can still draw it back. |
 | [Resource control](src/supplies.rs) | Weigh stock weapons, compatible ammunition, health, armor and Long Jump against what the bot already carries. An observed pickup starts an estimated return timer, not a guarantee that the item will be there. |
 | [Personal experience](src/experience.rs) | Remember firing positions that produced kills, sight lines onto busy routes and places where the bot took damage. A quiet lookout loses value, so the bot moves on. |
 | [Opponents](src/rivals.rs) | Repeated sightings reveal preferred weapons, engagement distances, jumps, regular camping spots and escape routes. A prediction is not a live target behind cover. |
@@ -100,13 +100,13 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 
 ### Why a bot goes there
 
-The route graph answers *how to get there*. Each character separately learns *where it pays to go* on each map. A busy approach to the Tau Cannon can be worth watching even if the bot already has one. A kill rewards the shooter's position, not the victim's. A bot can keep its distance from a dangerous corridor without every other character inheriting that preference.
+The route graph answers *how to get there*. Each character separately learns *where it pays to go* on each map. A busy approach to the Tau Cannon can be worth watching even if the bot already has one. A kill rewards the shooter's position, not the victim's. A death in a firefight does not make that corridor more expensive to cross.
 
 These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit.
 
 A bot can pause on a newly discovered balcony even before its first kill there. It looks down at visible approaches, shifts attention between sectors and moves on if nobody appears. A noise can turn its head without making it leave the lookout.
 
-Patrols spread out across reachable areas and rotate away from repeated room loops. A recent fight can draw a bot back to a contested area by a safer route. Damage makes a particular spot less appealing, but the penalty fades. On a long clear run a bot can use Tau Cannon recoil to accelerate. The server needs write access to save what the bots learn between sessions.
+Patrols spread out across reachable areas and rotate away from repeated room loops. A recent fight can draw a bot back to a contested area. Bots avoid lava, slime and active damaging `trigger_hurt` volumes, not busy parts of the map. On a long clear run a bot can use Tau Cannon recoil to accelerate. The server needs write access to save what the bots learn between sessions.
 
 ### What survives a restart
 

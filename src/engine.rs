@@ -76,6 +76,145 @@ const _: () = assert!(std::mem::offset_of!(enginefuncs_s, pfnGetPlayerStats) < E
 /// use-capable variant of the brush in either case.
 const BRUSH_USE_ONLY: i32 = 256;
 
+/// HLSDK trigger_hurt spawnflags that change hazard judgment for a bot.
+const TRAP_NO_CLIENTS: i32 = 8; // hurts monsters only, never players
+
+/// Standing GoldSrc player hull: 32×32×72, origin at the center.
+/// Ducking is smaller, so testing standing is conservative.
+const HULL_HALF: Vec3 = Vec3::new(16.0, 16.0, 36.0);
+
+/// A cached trigger_hurt: entity index plus its BSP-model AABB, refreshed
+/// once per map so queries never scan the world.
+struct Trap {
+    idx: i32,
+    serial: i32,
+    min: Vec3,
+    max: Vec3,
+}
+
+thread_local! {
+    static TRAPS: RefCell<Vec<Trap>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Recaches trigger_hurt volumes. Called at server activation, before any bot query.
+pub(crate) fn refresh_traps() {
+    let mut out = Vec::new();
+    if ready() {
+        for idx in max_clients() + 1..gp().maxEntities {
+            let e = pe(idx);
+            if is_free(e) {
+                continue;
+            }
+            // SAFETY: non-free edict from PEntityOfEntIndex; entvars read-only.
+            let v: &entvars_t = unsafe { &(*e).v };
+            let raw = eng!(pfnSzFromIndex(v.classname));
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: engine string base entries are stable NUL-terminated.
+            if unsafe { CStr::from_ptr(raw) }.to_bytes() == b"trigger_hurt" {
+                out.push(Trap {
+                    idx,
+                    // SAFETY: the live edict was checked above.
+                    serial: unsafe { (*e).serialnumber },
+                    min: v.absmin,
+                    max: v.absmax,
+                });
+            }
+        }
+    }
+    TRAPS.with(|t| *t.borrow_mut() = out);
+}
+
+/// Live judgment from entvars: disabled (SOLID_NOT, incl. Start Off toggles),
+/// healing (negative dmg) and monsters-only triggers never hurt a bot.
+fn trap_hurts(solid: i32, dmg: f32, spawnflags: i32) -> bool {
+    solid != SOLID_NOT && dmg > 0.0 && spawnflags & TRAP_NO_CLIENTS == 0
+}
+
+/// Standing-player AABB vs trigger AABB overlap.
+fn hull_overlaps_aabb(min: Vec3, max: Vec3, center: Vec3) -> bool {
+    let (lo, hi) = (center - HULL_HALF, center + HULL_HALF);
+    lo.x <= max.x
+        && hi.x >= min.x
+        && lo.y <= max.y
+        && hi.y >= min.y
+        && lo.z <= max.z
+        && hi.z >= min.z
+}
+
+/// Exact segment vs AABB (slab test). Tolerates degenerate directions
+/// (point queries, near-parallel rays through 1-unit-thick slabs).
+fn segment_hits_aabb(from: Vec3, to: Vec3, min: Vec3, max: Vec3) -> bool {
+    let mut tmin = 0.0_f32;
+    let mut tmax = 1.0_f32;
+    for axis in 0..3 {
+        let d = to[axis] - from[axis];
+        let (lo, hi) = (min[axis] - from[axis], max[axis] - from[axis]);
+        if d.abs() < f32::EPSILON {
+            if lo > 0.0 || hi < 0.0 {
+                return false;
+            }
+        } else {
+            let (mut t1, mut t2) = (lo / d, hi / d);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    tmin <= tmax
+}
+
+/// Live entvars of a cached trap; dead entities drop out of queries.
+fn trap_active(trap: &Trap) -> bool {
+    let e = pe(trap.idx);
+    if is_free(e) {
+        return false;
+    }
+    // SAFETY: read-only entvars of a live edict.
+    let v: &entvars_t = unsafe { &(*e).v };
+    // SAFETY: the slot is live, but may have been reused since activation.
+    unsafe { (*e).serialnumber == trap.serial && trap_hurts(v.solid, v.dmg, v.spawnflags) }
+}
+
+/// Any active cached trap overlapping a standing player hull at `center`.
+fn trap_hazardous(center: Vec3) -> bool {
+    TRAPS.with(|t| {
+        t.borrow()
+            .iter()
+            .any(|trap| hull_overlaps_aabb(trap.min, trap.max, center) && trap_active(trap))
+    })
+}
+
+/// Any active cached trap crossed by the segment.
+fn segment_hits_traps(from: Vec3, to: Vec3) -> bool {
+    TRAPS.with(|t| {
+        t.borrow().iter().any(|trap| {
+            segment_hits_aabb(from, to, trap.min - HULL_HALF, trap.max + HULL_HALF)
+                && trap_active(trap)
+        })
+    })
+}
+
+/// Liquid (lava/slime) judgment along a sample point. HLDM player origins are
+/// body centers: check the waist and the standing feet so shallow pools that
+/// only reach below center still register.
+fn liquid_at(p: Vec3) -> bool {
+    for z in [0.0, -36.0] {
+        let q = Vec3::new(p.x, p.y, p.z + z);
+        let c = eng!(pfnPointContents(&q as *const Vec3 as *const f32));
+        if c == CONTENTS_SLIME || c == CONTENTS_LAVA {
+            return true;
+        }
+    }
+    false
+}
+
 /// Our owned copy of the table prefix, viewed as the enginefuncs struct.
 fn ef() -> &'static enginefuncs_s {
     EFBUF.with(|b| unsafe { &*(b.as_ptr() as *const enginefuncs_s) })
@@ -204,6 +343,8 @@ macro_rules! eng {
         unsafe { f($($arg),*) }
     }};
 }
+
+use eng;
 
 fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', " ")).expect("paravibe: interior NUL in string")
@@ -812,8 +953,19 @@ impl Geometry for World {
         if !ready() {
             return false;
         }
-        let contents = eng!(pfnPointContents(&point as *const Vec3 as *const f32));
-        contents == CONTENTS_SLIME || contents == CONTENTS_LAVA
+        liquid_at(point) || trap_hazardous(point)
+    }
+
+    fn unsafe_path(&self, from: Vec3, to: Vec3) -> bool {
+        if !ready() {
+            return false;
+        }
+        // Exact sweep against trigger volumes; point sampling is too coarse
+        // for thin hurt slabs.
+        if segment_hits_traps(from, to) {
+            return true;
+        }
+        crate::world::liquid_path(from, to, liquid_at)
     }
 }
 
@@ -1115,5 +1267,88 @@ mod tests {
         // Player-derived views stay inert too.
         assert_eq!(ping_ms(1), None);
         assert_eq!(opponent_key(1), 0);
+    }
+
+    #[test]
+    fn trap_gate_respects_solid_healing_and_no_clients() {
+        // A normal active hurt trigger.
+        assert!(trap_hurts(3 /* SOLID_TRIGGER */, 10.0, 0));
+        // Start Off / removed: solid is disabled live.
+        assert!(!trap_hurts(SOLID_NOT, 10.0, 0));
+        // Zero or negative dmg heals instead of hurting.
+        assert!(!trap_hurts(3, 0.0, 0));
+        assert!(!trap_hurts(3, -25.0, 0));
+        // No-clients flag: hurts monsters only.
+        assert!(!trap_hurts(3, 10.0, TRAP_NO_CLIENTS));
+        // Target-once and client-only-touch flags stay hazardous.
+        assert!(trap_hurts(3, 10.0, 1 | 32));
+    }
+
+    #[test]
+    fn hull_overlap_covers_player_extents() {
+        // Trigger slab at floor level, origin centered inside.
+        let min = Vec3::new(-64.0, -64.0, 36.0);
+        let max = Vec3::new(0.0, 0.0, 108.0);
+        assert!(hull_overlaps_aabb(min, max, Vec3::new(-32.0, -32.0, 36.0)));
+        // A player's 16-unit radius reaches into the slab from outside.
+        assert!(hull_overlaps_aabb(min, max, Vec3::new(14.0, -32.0, 36.0)));
+        assert!(!hull_overlaps_aabb(min, max, Vec3::new(18.0, -32.0, 36.0)));
+        // Head above the slab top misses despite overlapping in X/Y.
+        assert!(!hull_overlaps_aabb(
+            min,
+            max,
+            Vec3::new(-32.0, -32.0, 150.0)
+        ));
+    }
+
+    #[test]
+    fn segment_sweep_catches_thin_slabs() {
+        // 1-unit-thick vertical slab a walk crosses head-on.
+        let (min, max) = (Vec3::new(100.0, -32.0, 0.0), Vec3::new(101.0, 32.0, 128.0));
+        assert!(segment_hits_aabb(
+            Vec3::ZERO,
+            Vec3::new(200.0, 0.0, 0.0),
+            min,
+            max
+        ));
+        // Endpoint inside an active trap counts even if the start is outside.
+        assert!(segment_hits_aabb(
+            Vec3::ZERO,
+            Vec3::new(100.5, 0.0, 64.0),
+            min,
+            max
+        ));
+        // Path passing clear of the slab.
+        assert!(!segment_hits_aabb(
+            Vec3::new(0.0, 64.0, 0.0),
+            Vec3::new(200.0, 64.0, 0.0),
+            min,
+            max
+        ));
+        // Horizontal beam grazing under a floor slab above walk height.
+        let (lmin, lmax) = (
+            Vec3::new(-100.0, -100.0, 200.0),
+            Vec3::new(100.0, 100.0, 201.0),
+        );
+        assert!(!segment_hits_aabb(
+            Vec3::ZERO,
+            Vec3::new(100.0, 0.0, 0.0),
+            lmin,
+            lmax
+        ));
+        // Degenerate point query inside the box.
+        assert!(segment_hits_aabb(
+            Vec3::new(100.5, 0.0, 64.0),
+            Vec3::new(100.5, 0.0, 64.0),
+            min,
+            max
+        ));
+    }
+
+    #[test]
+    fn trap_refresh_without_engine_stays_empty_and_inert() {
+        refresh_traps();
+        assert!(World(0).hazardous(Vec3::ZERO) == false);
+        assert!(!World(0).unsafe_path(Vec3::ZERO, Vec3::ONE));
     }
 }

@@ -15,7 +15,7 @@ use crate::hearing::{Kind, Noise};
 use crate::movement::IN_JUMP;
 use crate::navigation::Graph;
 use crate::tactics::Tactics;
-use crate::world::{Action, Item, Player, Profile};
+use crate::world::{Action, Geometry, Item, Player, Profile};
 use glam::Vec3;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -731,14 +731,14 @@ impl Server {
         let victim_is_bot = self.bot_mut(victim).is_some();
         let killer_is_bot = self.owned(killer);
         // Feed positions before any mutable borrow: the kill credits the
-        // SHOOTER's own vantage point (a suicide never counts), and the
-        // bot's own death is a hurt like any damage taken.
+        // SHOOTER's own vantage point (a suicide never counts), and
+        // world kills and suicides aren't evidence of a firefight.
         let kill_pos = if killer_is_bot && !suicide {
             self.player_pos(killer)
         } else {
             None
         };
-        let victim_pos = if victim_is_bot {
+        let victim_pos = if victim_is_bot && killer > 0 && !suicide {
             self.player_pos(victim)
         } else {
             None
@@ -763,12 +763,7 @@ impl Server {
                 }
             }
         }
-        // The victim stops being a valid target everywhere, and the spot
-        // where somebody died stays dangerous in the nav graph.
         self.forget_in_all_brains(victim);
-        if let Some(pos) = self.player_pos(victim) {
-            self.graph.danger(pos, 60.0, now);
-        }
         let killer_name = engine::name(killer);
         let victim_name = engine::name(victim);
         // Killer bot always brags (never on suicide); victim bot mourns.
@@ -1267,6 +1262,7 @@ fn with_state_or_queue(ev: impl FnOnce() -> Ev) {
 // --- plugin entry points ---
 
 pub fn init() {
+    engine::refresh_traps();
     let dir = config_dir();
     let config = match Config::load(&dir) {
         Ok(c) => c,
@@ -1396,10 +1392,9 @@ fn run_frame(st: &mut Server) {
             if st.bots[i].respawn_at.take().is_some() {
                 st.bots[i].last_health = me.health;
             }
-            // Damage taken since the last tick marks the spot as dangerous.
-            if me.health < st.bots[i].last_health {
+            // Environmental damage must not attract patrols to a trap.
+            if me.health < st.bots[i].last_health && !engine::World(slot).hazardous(me.pos) {
                 let damage = st.bots[i].last_health - me.health;
-                st.graph.danger(me.pos, damage, now);
                 st.bots[i].brain.experience_mut().hurt(me.pos, damage);
                 st.bots[i].exp_dirty = true;
             }
