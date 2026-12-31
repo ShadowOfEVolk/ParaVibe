@@ -42,6 +42,30 @@ const MIN_SCORE: f32 = 20.0;
 const CELL_BYTES: usize = 48;
 /// File format version.
 const VERSION: u32 = 2;
+/// Kills from one perch while continuously holding it before rotating away
+/// (an exposed successful perch draws revenge).
+const ROTATE_KILLS: u32 = 4;
+/// Seconds a rotated perch stays excluded from goal selection.
+const ROTATE_COOLDOWN_S: f32 = 15.0;
+/// Gap between perch kills within which the streak continues.
+const KILL_STREAK_GAP: f32 = 30.0;
+/// Real held presence (from visit deltas) before kills count as a streak.
+const MIN_HOLD_S: f32 = 1.0;
+/// Learned item respawn intervals outside this band are not observations.
+const RESPAWN_MIN_S: f32 = 4.0;
+const RESPAWN_MAX_S: f32 = 120.0;
+/// Consistent interval observations needed before a learned value is used.
+const RESPAWN_SAMPLES: u32 = 2;
+/// Only tightly cadenced observations (0.4s drive loop) extend the watch
+/// window: a blind gap breaks available -> absent -> available continuity.
+const OBS_GAP_S: f32 = 1.5;
+/// Known pickup spots / respawn observations retained.
+const MAX_ITEM_SPOTS: usize = 256;
+/// Pickup knowledge is keyed by quantized position + classname, not id.
+const ITEM_CELL: f32 = 16.0;
+/// Gauss weapon bit / ammo slot (keep in sync with strategy.rs).
+const GAUSS_WBIT: u32 = 9;
+const GAUSS_AMMO_SLOT: usize = 9;
 
 fn cell_key(p: Vec3, size: f32) -> (i32, i32, i32) {
     (
@@ -76,6 +100,45 @@ struct Cell {
     empty_seconds: f32,
     /// Time anchor for visit deltas; transient, never persisted.
     last_touch: f32,
+    // Transient below: never persisted.
+    /// Accumulated real seconds actually present at this spot.
+    hold: f32,
+    /// Time of the last streak-counted kill from this spot.
+    last_kill: f32,
+    /// Consecutive real kills from this perch while holding it.
+    streak: u32,
+    /// Until this clock time the perch is rotated away from (exposed).
+    cooldown_until: f32,
+}
+
+/// One observed pickup spot: location knowledge + learned respawn timing.
+#[derive(Clone, Debug, Default)]
+struct SpotObs {
+    /// Ever seen in line of sight at this spot.
+    known: bool,
+    /// Classname (kept for the serialized name-based v2 format).
+    name: String,
+    /// EMA of observed taken -> respawned intervals.
+    interval: f32,
+    /// Consistent observations folded into `interval`.
+    samples: u32,
+    /// Last clock time the item was seen unavailable (LOS).
+    taken_at: Option<f32>,
+    /// Last clock time the item was seen available (LOS).
+    last_available: Option<f32>,
+    /// Last observation of any kind.
+    last_seen: Option<f32>,
+}
+
+/// Stable 64-bit FNV-1a class hash: allocation-free hot-path keying; the
+/// name itself is only stored for the name-based save format.
+fn class_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl Cell {
@@ -100,6 +163,9 @@ pub(crate) struct Experience {
     /// Real previous enemy mark for speed, or None before first contact /
     /// after the trail went cold.
     prev: Option<(Vec3, f32)>,
+    /// Pickup spots observed in line of sight: quantized pos + stable class
+    /// hash (never the entity id).
+    items: HashMap<((i32, i32, i32), u64), SpotObs>,
 }
 
 impl Experience {
@@ -188,6 +254,18 @@ impl Experience {
         let cell = self.touch(cell_key(pos, CELL), pos, now);
         cell.kills = (cell.kills * 0.9 + 10.0).min(30.0);
         cell.empty_seconds = 0.0; // enemy was right here moments ago
+        // Perch streak: only real kills while continuously holding the spot
+        // (real held time + spread in time) count; frame-spam training at
+        // one clock instant never triggers the rotation.
+        let continued = cell.hold >= MIN_HOLD_S
+            && now > cell.last_kill
+            && now - cell.last_kill <= KILL_STREAK_GAP;
+        cell.streak = if continued { cell.streak + 1 } else { 1 };
+        cell.last_kill = now;
+        if cell.streak >= ROTATE_KILLS {
+            cell.cooldown_until = now + ROTATE_COOLDOWN_S;
+            cell.streak = 0;
+        }
     }
 
     pub(crate) fn hurt(&mut self, pos: Vec3, amount: f32) {
@@ -227,6 +305,7 @@ impl Experience {
                     };
                     cell.last_touch = now;
                     cell.visits += 1;
+                    cell.hold += delta.min(EMPTY_GAP_CAP_S);
                     if visible {
                         cell.empty_seconds = 0.0; // we are here and can see
                     } else {
@@ -263,7 +342,7 @@ impl Experience {
     /// Costly geometry checks run only after the value filter.
     pub(crate) fn best(
         &self,
-        _me: &Player,
+        me: &Player,
         profile: &Profile,
         _items: &[Item],
         geo: &impl Geometry,
@@ -286,6 +365,13 @@ impl Experience {
 
         // Rank by the raw score; the clamp applies only to what we return,
         // so ties at 120 stay deterministic.
+        // Camping needs a ranged weapon and ammo for it: dry or melee-only
+        // bots must rotate and fetch, never hold a perch.
+        let ranged = me.weapons & !1 != 0; // anything besides the crowbar
+        let dry_gauss = me.weapons == 1 << GAUSS_WBIT && me.ammo[GAUSS_AMMO_SLOT] <= 0;
+        if !ranged || dry_gauss {
+            return None;
+        }
         let mut best: Option<(Vec3, f32, f32)> = None;
         for cell in self.cells.values() {
             // Held the spot with zero contact: bonuses shrink towards the
@@ -293,12 +379,16 @@ impl Experience {
             if cell.empty_seconds >= EMPTY_LIMIT_S {
                 continue;
             }
+            // Exposed successful perch on rotation cooldown: leave it be.
+            if cell.cooldown_until > self.clock {
+                continue;
+            }
             let raw = cell.value();
             if raw <= 0.1 {
                 continue;
             }
             let hold_mult = 1.0 - (cell.empty_seconds / EMPTY_LIMIT_S).clamp(0.0, 1.0) * 0.7;
-            let dist = _me.pos.distance(cell.pos);
+            let dist = me.pos.distance(cell.pos);
             // Staleness discounts every bonus alike; penalties stay absolute.
             let mut score = 30.0
                 + raw * 6.0
@@ -306,8 +396,37 @@ impl Experience {
                     * (cell.vantage * w_vantage * 2.0
                         + cell.traffic * w_traffic * 3.0 // intercept corridor
                         + explore * 8.0 / (1.0 + cell.visits as f32));
+            // Relative elevation: a spot above its immediate neighbourhood
+            // overlooks the approaches around it.
+            let mut elev = 0.0f32;
+            let (kx, ky, kz) = cell_key(cell.pos, CELL);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(n) = self.cells.get(&(kx + dx, ky + dy, kz + dz)) {
+                            elev = elev.max(cell.pos.z - n.pos.z);
+                        }
+                    }
+                }
+            }
+            let elev01 = (elev / 64.0).clamp(0.0, 4.0);
+            // Don't count traffic-heavy corridors twice.
+            let mut sightline = 0.0f32;
+            let lean = ((cell.vantage - cell.traffic) / 20.0).clamp(0.0, 1.0);
+            if lean > 0.0 && cell.traffic_pos != Vec3::ZERO {
+                let len = cell.pos.distance(cell.traffic_pos);
+                if len > 256.0
+                    && geo
+                        .trace(cell.pos + Vec3::new(0.0, 0.0, 28.0), cell.traffic_pos)
+                        .fraction
+                        >= 1.0
+                {
+                    sightline = (len / 512.0).min(4.0) * lean;
+                }
+            }
             score -= self.danger(cell.pos) * w_danger;
             score -= dist * 0.04;
+            score += hold_mult * (elev01 * w_vantage * 3.0 + sightline * w_vantage * 2.0);
             if !score.is_finite() || score < MIN_SCORE {
                 continue;
             }
@@ -353,7 +472,86 @@ impl Experience {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.cells.len()
+        self.cells.len() + self.items.len()
+    }
+
+    /// Record a line-of-sight item observation: location knowledge and, on
+    /// repeated taken -> respawned transitions, the actual respawn interval
+    /// (per position/class, never per entity id).
+    pub(crate) fn observe_item(&mut self, pos: Vec3, classname: &str, available: bool, now: f32) {
+        if !finite(pos) || classname.is_empty() || !now.is_finite() || now < 0.0 {
+            return;
+        }
+        self.clock = self.clock.max(now);
+        let key = (cell_key(pos, ITEM_CELL), class_hash(classname));
+        if self.items.len() >= MAX_ITEM_SPOTS && !self.items.contains_key(&key) {
+            return;
+        }
+        let e = self.items.entry(key).or_insert_with(|| SpotObs {
+            known: true,
+            name: classname.to_string(),
+            ..SpotObs::default()
+        });
+        e.known = true;
+        // A blind gap longer than one watch cadence breaks the continuous
+        // available -> absent -> available window: start it over.
+        if let Some(ls) = e.last_seen {
+            if now - ls > OBS_GAP_S {
+                e.taken_at = None;
+                e.last_available = None;
+            }
+        }
+        e.last_seen = Some(now);
+        if available {
+            if let Some(gone) = e.taken_at {
+                let iv = now - gone;
+                if (RESPAWN_MIN_S..=RESPAWN_MAX_S).contains(&iv) {
+                    match e.samples {
+                        0 => {
+                            e.interval = iv;
+                            e.samples = 1;
+                        }
+                        _ if (iv - e.interval).abs() <= e.interval * 0.6 => {
+                            e.interval = e.interval * 0.6 + iv * 0.4;
+                            e.samples = e.samples.saturating_add(1);
+                        }
+                        // A single prior observation adopts the new value; a
+                        // trusted estimate ignores outliers instead.
+                        1 => e.interval = iv,
+                        _ => {}
+                    }
+                }
+                e.taken_at = None;
+            }
+            e.last_available = Some(now);
+        } else if e.taken_at.is_none() {
+            // Absence only starts a window we actually saw stocked before.
+            if e.last_available.is_some() {
+                e.taken_at = Some(now);
+            }
+        }
+    }
+
+    /// Have we ever seen this pickup spot in line of sight? Location
+    /// knowledge only; says nothing about current availability.
+    pub(crate) fn knows_item(&self, pos: Vec3, classname: &str) -> bool {
+        if !finite(pos) {
+            return false;
+        }
+        self.items
+            .get(&(cell_key(pos, ITEM_CELL), class_hash(classname)))
+            .map_or(false, |s| s.known)
+    }
+
+    /// Learned respawn interval for this spot, once observations agree.
+    pub(crate) fn respawn_interval(&self, pos: Vec3, classname: &str) -> Option<f32> {
+        if !finite(pos) {
+            return None;
+        }
+        let e = self
+            .items
+            .get(&(cell_key(pos, ITEM_CELL), class_hash(classname)))?;
+        (e.samples >= RESPAWN_SAMPLES).then(|| e.interval.clamp(RESPAWN_MIN_S, RESPAWN_MAX_S))
     }
 
     /// Bounded, versioned, atomic persistence. Transient timers are skipped;
@@ -391,6 +589,38 @@ impl Experience {
             }
             buf.extend_from_slice(&c.visits.to_le_bytes());
             buf.extend_from_slice(&c.seen.to_le_bytes());
+        }
+        // Trailing v2 section: pickup knowledge. Older loaders ignore it;
+        // files without it load with empty knowledge.
+        let known: Vec<((i32, i32, i32), &SpotObs)> = self
+            .items
+            .iter()
+            .filter(|(_, s)| s.known)
+            .map(|(k, s)| (k.0, s))
+            .collect();
+        buf.extend_from_slice(&(known.len() as u32).to_le_bytes());
+        for (k, s) in &known {
+            buf.extend_from_slice(&k.0.to_le_bytes());
+            buf.extend_from_slice(&k.1.to_le_bytes());
+            buf.extend_from_slice(&k.2.to_le_bytes());
+            buf.push(s.name.len().min(255) as u8);
+            buf.extend_from_slice(&s.name.as_bytes()[..s.name.len().min(255)]);
+        }
+        let learned: Vec<((i32, i32, i32), &SpotObs)> = self
+            .items
+            .iter()
+            .filter(|(_, s)| s.samples > 0)
+            .map(|(k, s)| (k.0, s))
+            .collect();
+        buf.extend_from_slice(&(learned.len() as u32).to_le_bytes());
+        for (k, s) in &learned {
+            buf.extend_from_slice(&k.0.to_le_bytes());
+            buf.extend_from_slice(&k.1.to_le_bytes());
+            buf.extend_from_slice(&k.2.to_le_bytes());
+            buf.push(s.name.len().min(255) as u8);
+            buf.extend_from_slice(&s.name.as_bytes()[..s.name.len().min(255)]);
+            buf.extend_from_slice(&s.interval.clamp(RESPAWN_MIN_S, RESPAWN_MAX_S).to_le_bytes());
+            buf.extend_from_slice(&s.samples.to_le_bytes());
         }
         // Atomic replace: write sibling temp file, fsync, rename over target.
         let tmp = path.with_extension("xp.tmp");
@@ -435,8 +665,7 @@ impl Experience {
                 danger: f(24).clamp(0.0, 100.0),
                 visits: u32::from_le_bytes(buf[o + 40..o + 44].try_into().unwrap()),
                 seen: u32::from_le_bytes(buf[o + 44..o + 48].try_into().unwrap()),
-                empty_seconds: 0.0,
-                last_touch: 0.0,
+                ..Cell::default()
             };
             // Invalid/nonfinite data: drop the cell rather than trust it.
             if !finite(cell.pos)
@@ -449,6 +678,82 @@ impl Experience {
                 continue;
             }
             me.cells.insert(cell_key(pos, CELL), cell);
+        }
+        // Optional trailing section (absent in early v2 files).
+        let mut o = 12 + count * CELL_BYTES;
+        if buf.len() >= o + 4 {
+            let known = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+            o += 4;
+            if known > MAX_ITEM_SPOTS {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "known count"));
+            }
+            for _ in 0..known {
+                if buf.len() < o + 13 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "known trunc"));
+                }
+                let k = (
+                    i32::from_le_bytes(buf[o..o + 4].try_into().unwrap()),
+                    i32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()),
+                    i32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap()),
+                );
+                let nlen = buf[o + 12] as usize;
+                o += 13;
+                if buf.len() < o + nlen {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "known name"));
+                }
+                let name = String::from_utf8_lossy(&buf[o..o + nlen]).into_owned();
+                o += nlen;
+                me.items
+                    .entry((k, class_hash(&name)))
+                    .or_insert_with(|| SpotObs {
+                        known: true,
+                        name,
+                        ..SpotObs::default()
+                    })
+                    .known = true;
+            }
+            if buf.len() >= o + 4 {
+                let obs = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+                o += 4;
+                if obs > MAX_ITEM_SPOTS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "respawn count"));
+                }
+                for _ in 0..obs {
+                    if buf.len() < o + 13 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "obs trunc"));
+                    }
+                    let k = (
+                        i32::from_le_bytes(buf[o..o + 4].try_into().unwrap()),
+                        i32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()),
+                        i32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap()),
+                    );
+                    let nlen = buf[o + 12] as usize;
+                    o += 13;
+                    if buf.len() < o + nlen + 8 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "obs entry"));
+                    }
+                    let name = String::from_utf8_lossy(&buf[o..o + nlen]).into_owned();
+                    o += nlen;
+                    let interval = f32::from_le_bytes(buf[o..o + 4].try_into().unwrap())
+                        .clamp(RESPAWN_MIN_S, RESPAWN_MAX_S);
+                    let samples =
+                        u32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()).min(1_000_000);
+                    o += 8;
+                    if !interval.is_finite() {
+                        continue;
+                    }
+                    let e = me
+                        .items
+                        .entry((k, class_hash(&name)))
+                        .or_insert_with(|| SpotObs {
+                            known: true,
+                            name,
+                            ..SpotObs::default()
+                        });
+                    e.interval = interval;
+                    e.samples = samples;
+                }
+            }
         }
         Ok(me)
     }
@@ -486,6 +791,12 @@ mod tests {
             health: 100.0,
             armor: 0.0,
             alive: true,
+            weapons: 1 << GAUSS_WBIT,
+            ammo: {
+                let mut a = [0; 32];
+                a[GAUSS_AMMO_SLOT] = 50;
+                a
+            },
             ..Default::default()
         }
     }
@@ -716,6 +1027,193 @@ mod tests {
         assert_eq!(deepseek, traffic_spot, "DeepSeek prefers the intercept");
     }
 
+    #[test]
+    fn dry_or_melee_bot_never_camps() {
+        let mut x = Experience::default();
+        let spot = Vec3::new(0.0, 0.0, 0.0);
+        x.kill(spot);
+        // Gauss only, no ammo: rotate and fetch, do not hold the perch.
+        let mut dry = me(spot);
+        dry.ammo[GAUSS_AMMO_SLOT] = 0;
+        assert!(x.best(&dry, &profile(5), &[], &OpenGeo).is_none());
+        // Crowbar only: no ranged weapon, no camping.
+        let mut melee = me(spot);
+        melee.weapons = 1;
+        assert!(x.best(&melee, &profile(5), &[], &OpenGeo).is_none());
+        // Backup gun alongside a dry gauss still allows camping.
+        let mut backup = me(spot);
+        backup.weapons = (1 << GAUSS_WBIT) | 2;
+        backup.ammo[GAUSS_AMMO_SLOT] = 0;
+        assert!(x.best(&backup, &profile(5), &[], &OpenGeo).is_some());
+    }
+
+    #[test]
+    fn exposed_perch_rotates_after_real_kill_streak() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(0.0, 0.0, 0.0);
+        let other = Vec3::new(1024.0, 0.0, 0.0);
+        x.kill(perch);
+        x.kill(other);
+        // Real continuous hold: presence over time, kills spread in time.
+        let mut t = 1.0f32;
+        for _ in 0..4 {
+            for _ in 0..3 {
+                x.visit(perch, true, t);
+                t += 0.5;
+            }
+            x.kill(perch);
+            t += 2.0;
+        }
+        // The perch sits out its rotation cooldown; the other site remains.
+        let (pos, _) = x
+            .best(&me(other), &profile(5), &[], &OpenGeo)
+            .expect("other site must remain");
+        assert_eq!(pos, other);
+        // Fresh training kills at the same clock never trigger a rotation:
+        // four kills without real held presence leave the perch selectable.
+        let mut y = Experience::default();
+        for _ in 0..4 {
+            y.kill(perch);
+        }
+        assert_eq!(
+            y.best(&me(perch), &profile(5), &[], &OpenGeo).unwrap().0,
+            perch
+        );
+        // Cooldown expires and the perch returns.
+        x.visit(other, true, 100.0);
+        assert_eq!(
+            x.best(&me(other), &profile(5), &[], &OpenGeo).unwrap().0,
+            perch
+        );
+    }
+
+    #[test]
+    fn elevated_overlook_outranks_equal_flat_site() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(0.0, 0.0, 140.0); // one cell above the ground cell
+        let flat = Vec3::new(512.0, 0.0, 0.0);
+        x.kill(perch);
+        x.kill(flat);
+        // Ground cell directly below the perch: the perch overlooks it.
+        x.sight(Vec3::new(0.0, 0.0, 10.0), Vec3::new(900.0, 0.0, 10.0), 1.0);
+        // Equidistant, same kill value: elevation breaks the tie upward.
+        let mid = Vec3::new(256.0, 0.0, 70.0);
+        let (pos, _) = x.best(&me(mid), &profile(5), &[], &OpenGeo).unwrap();
+        assert_eq!(pos, perch);
+    }
+
+    #[test]
+    fn long_visible_sightline_outranks_equal_occluded_site() {
+        // Wall plane at x=1700: site A sees its far anchor, site B does not.
+        struct HalfWall;
+        impl Geometry for HalfWall {
+            fn trace(&self, from: Vec3, to: Vec3) -> crate::world::Trace {
+                self.hull(from, to, false)
+            }
+            fn hull(&self, from: Vec3, to: Vec3, _d: bool) -> crate::world::Trace {
+                let (x0, x1) = if from.x <= to.x {
+                    (from.x, to.x)
+                } else {
+                    (to.x, from.x)
+                };
+                let blocked = 1700.0 > x0 && 1700.0 < x1;
+                crate::world::Trace {
+                    end: to,
+                    fraction: if blocked { 0.5 } else { 1.0 },
+                    hit: i32::from(blocked),
+                    ..Default::default()
+                }
+            }
+            fn hazardous(&self, _p: Vec3) -> bool {
+                false
+            }
+        }
+        let mut x = Experience::default();
+        let seen = Vec3::new(0.0, 0.0, 0.0);
+        let blind = Vec3::new(512.0, 0.0, 0.0);
+        x.kill(seen);
+        x.kill(blind);
+        // Separate encounters, not one rival sprinting between sectors.
+        let gap = PREV_KEEP_S + ENCOUNTER_GAP;
+        for i in 0..3 {
+            let t = 1.0 + i as f32 * 2.0 * gap;
+            x.sight(seen, Vec3::new(1500.0, 300.0 * i as f32, 0.0), t);
+            x.sight(blind, Vec3::new(3000.0, 300.0 * i as f32, 0.0), t + gap);
+        }
+        // Equidistant, same value: only the visible long sightline differs.
+        let mid = Vec3::new(256.0, 0.0, 0.0);
+        let (pos, _) = x.best(&me(mid), &profile(5), &[], &HalfWall).unwrap();
+        assert_eq!(pos, seen);
+    }
+
+    /// Watch one respawn cycle at the 0.4s drive cadence: available until
+    /// `gone`, absent through the window, available again at `back`.
+    fn watch(x: &mut Experience, spot: Vec3, classname: &str, gone: f32, back: f32) {
+        let mut t = gone - 1.0;
+        while t < back {
+            x.observe_item(spot, classname, t < gone, t);
+            t += 0.4;
+        }
+        x.observe_item(spot, classname, true, back);
+    }
+
+    #[test]
+    fn learned_item_respawn_intervals_beat_defaults() {
+        let mut x = Experience::default();
+        let spot = Vec3::new(100.0, 0.0, 0.0);
+        // Two consistent taken -> respawned cycles of ~30s: trusted.
+        watch(&mut x, spot, "item_healthkit", 11.0, 41.0);
+        watch(&mut x, spot, "item_healthkit", 71.0, 101.0);
+        let iv = x
+            .respawn_interval(spot, "item_healthkit")
+            .expect("consistent cycles must be learned");
+        assert!((iv - 30.0).abs() < 3.0, "learned {iv}");
+        // A different spot / class has no knowledge (per position+class).
+        assert_eq!(
+            x.respawn_interval(spot + Vec3::X * 32.0, "item_healthkit"),
+            None
+        );
+        assert_eq!(x.respawn_interval(spot, "item_battery"), None);
+        // One cycle only: never trusted, defaults stay in charge.
+        let mut y = Experience::default();
+        watch(&mut y, spot, "item_healthkit", 11.0, 41.0);
+        assert_eq!(y.respawn_interval(spot, "item_healthkit"), None);
+        // A trusted estimate ignores inconsistent outliers.
+        watch(&mut y, spot, "item_healthkit", 51.0, 81.0); // agrees
+        watch(&mut y, spot, "item_healthkit", 91.0, 201.0); // ~110s outlier
+        let robust = y.respawn_interval(spot, "item_healthkit").unwrap();
+        assert!(
+            (robust - 30.0).abs() < 3.0,
+            "outlier must not replace a trusted estimate: {robust}"
+        );
+        // A blind gap (absent sighting, then minutes of no observation)
+        // breaks continuity: the interval is never learned from it.
+        let mut z = Experience::default();
+        z.observe_item(spot, "item_healthkit", true, 5.0);
+        z.observe_item(spot, "item_healthkit", false, 6.0);
+        z.observe_item(spot, "item_healthkit", true, 90.0);
+        assert_eq!(z.respawn_interval(spot, "item_healthkit"), None);
+        // Location knowledge and learned intervals survive a save/reload.
+        let dir = std::env::temp_dir().join("paravibe_xp_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("items.xp");
+        let _ = std::fs::remove_file(&path);
+        x.save(&path).unwrap();
+        let w = Experience::load(&path).unwrap();
+        assert!(w.knows_item(spot, "item_healthkit"));
+        assert!((w.respawn_interval(spot, "item_healthkit").unwrap() - iv).abs() < 0.01);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_item_observations_ignored() {
+        let mut x = Experience::default();
+        x.observe_item(Vec3::NAN, "item_healthkit", true, 1.0);
+        x.observe_item(Vec3::ZERO, "", true, 1.0);
+        x.observe_item(Vec3::ZERO, "item_healthkit", true, -1.0);
+        assert!(!x.knows_item(Vec3::ZERO, "item_healthkit"));
+        assert_eq!(x.respawn_interval(Vec3::NAN, "item_healthkit"), None);
+    }
     #[test]
     fn invalid_inputs_ignored() {
         let mut x = Experience::default();

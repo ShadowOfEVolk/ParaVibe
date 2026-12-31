@@ -12,7 +12,10 @@ use crate::movement::{Input as MoveInput, Motion, Movement};
 use crate::navigation::{Graph, Route};
 use crate::perception::Perception;
 use crate::strategy::Strategy;
+use crate::tactics::Tactics;
 use crate::world::{Action, Geometry, Item, Player, Profile};
+
+use std::collections::VecDeque;
 
 /// GoldSrc IN_USE bit (client.h); chargers are activated with it.
 const IN_USE: u16 = 1 << 5;
@@ -35,6 +38,24 @@ const TURN_RATE: f32 = 540.0;
 /// Forward speed is throttled to zero while our view is this far off the
 /// travel direction (cos threshold); we turn first, then run.
 const FACE_ALIGN: f32 = 0.2;
+/// Perceptual latency cap (seconds): delayed sight/sound samples older than
+/// this are useless — server RTT jitter above it clamps, never grows memory.
+const LATENCY_MAX: f32 = 1.5;
+/// Bounded timed-sample pool for delayed sight snapshots.
+const SIGHT_CAP: usize = 64;
+/// Reach at which a tactical `use_button` target is actually pressed.
+const USE_REACH: f32 = 96.0;
+/// This close we stop and face the button instead of walking past it.
+const USE_CLOSE: f32 = 40.0;
+/// A victim's hurt feedback counts as *our* hit only this long after we fired.
+const HIT_WINDOW: f32 = 1.0;
+/// Corner-view probe distance and max peek angle (degrees).
+const CORNER_AHEAD: f32 = 256.0;
+const CORNER_OFF: f32 = 38.0;
+/// Learned route jumps fire only within this yaw error of the takeoff.
+const JUMP_ALIGN_DEG: f32 = 30.0;
+/// Longjump edges need a real run-up before the crouch-jump start.
+const LJ_MIN_SPEED: f32 = 240.0;
 
 /// All fourteen HLDM weapons: (weapon id, classname, magazine size; -1 = none).
 /// Id 5 (chaingun) is reserved and never spawned.
@@ -81,6 +102,17 @@ fn fill_ammo(me: &Player, out: &mut Vec<Ammo>) {
     }
 }
 
+/// Re-decompose a wish move computed for `yaw` onto command angles
+/// `yaw + off`: the view turns into the corner, the travel direction stays.
+fn recompose(yaw: f32, off: f32, forward: f32, side: f32) -> (f32, f32) {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let wish = Vec3::new(cy, sy, 0.0) * forward + Vec3::new(sy, -cy, 0.0) * side;
+    let (s2, c2) = (yaw + off).to_radians().sin_cos();
+    let fw = Vec3::new(c2, s2, 0.0);
+    let rt = Vec3::new(s2, -c2, 0.0);
+    (wish.dot(fw), wish.dot(rt))
+}
+
 /// Direction -> GoldSrc view angles (pitch, yaw), pitch negative looking up.
 fn angles_from_dir(dir: Vec3) -> Vec2 {
     let len = dir.length();
@@ -117,6 +149,23 @@ pub struct Brain {
     scan_center: f32,
     /// Death latch: per-life reset runs once per death, not every dead frame.
     life_dead: bool,
+    /// Learned map + opponent tactics (crosses lives; server loads/saves it
+    /// and feeds death/cue events straight into this field).
+    pub(crate) tactics: Tactics,
+    /// Perceptual latency (ms, server RTT): sight/sound/search reactions are
+    /// delayed by it; own movement is never delayed.
+    pub(crate) latency_ms: f32,
+    /// Bounded timed sight samples: (sample time, seen enemy or None).
+    sight_buf: VecDeque<(f32, Option<Player>)>,
+    /// Sounds waiting out their latency: (deliver at, position).
+    sound_buf: VecDeque<(f32, Vec3)>,
+    /// Tactical goal tag currently overriding strategy ("shelter", "ambush",
+    /// "cover", ...), None while plain strategy goals drive us.
+    tactical_tag: Option<&'static str>,
+    /// Our last shot at a visible enemy: (slot, time) — for hurt feedback.
+    shot: Option<(i32, f32)>,
+    /// Rising-edge latch for the victim hurt feedback flag.
+    hurt_latch: bool,
 }
 
 impl Default for Brain {
@@ -137,14 +186,35 @@ impl Default for Brain {
             ammo_buf: Vec::with_capacity(9),
             scan_center: f32::NAN,
             life_dead: false,
+            tactics: Tactics::default(),
+            latency_ms: 0.0,
+            sight_buf: VecDeque::new(),
+            sound_buf: VecDeque::new(),
+            tactical_tag: None,
+            shot: None,
+            hurt_latch: false,
         }
     }
 }
 
 impl Brain {
-    /// Sound stimulus (footsteps, gunfire) — forwarded to perception.
+    /// Sound stimulus (footsteps, gunfire). Held until its latency elapses,
+    /// then delivered to perception by `tick` — the bot reacts to sounds as
+    /// late as it sees.
     pub fn hear(&mut self, pos: Vec3, now: f32) {
-        self.perception.hear(pos, now);
+        let at = now + (self.latency_ms / 1000.0).min(LATENCY_MAX);
+        self.sound_buf.push_back((at, pos));
+        if self.sound_buf.len() > 64 {
+            self.sound_buf.pop_front();
+        }
+    }
+
+    /// Deliver every sound whose latency has elapsed.
+    fn flush_sounds(&mut self, now: f32) {
+        while self.sound_buf.front().map_or(false, |(at, _)| *at <= now) {
+            let (_, pos) = self.sound_buf.pop_front().unwrap();
+            self.perception.hear(pos, now);
+        }
     }
 
     /// Learned experience (read-only): firing positions, danger, visits.
@@ -157,9 +227,10 @@ impl Brain {
         &mut self.strategy.experience
     }
 
-    /// Current strategy intent (e.g. "position", "explore", "fetch").
+    /// Current strategy intent (e.g. "position", "explore", "fetch"); a
+    /// tactical goal override reports its tag instead (debug).
     pub(crate) fn intent(&self) -> &'static str {
-        self.strategy.intent()
+        self.tactical_tag.unwrap_or_else(|| self.strategy.intent())
     }
 
     /// Per-life reset on death: everything transient goes — perception,
@@ -184,12 +255,23 @@ impl Brain {
         self.last_strategy = f32::NEG_INFINITY;
         self.scan_center = f32::NAN;
         self.life_dead = false;
+        // Learned tactics cross lives exactly like Experience does.
+        self.tactics.reset_life();
+        self.sight_buf.clear();
+        self.sound_buf.clear();
+        self.tactical_tag = None;
+        self.shot = None;
+        self.hurt_latch = false;
     }
 
     /// A player slot died / disconnected / respawned elsewhere. The caller
     /// also calls `graph.forget(slot)` — the brain does not own the graph.
     pub fn forget(&mut self, slot: i32) {
         self.perception.forget(slot);
+        self.tactics.forget(slot);
+        self.sight_buf
+            .retain(|(_, e)| e.map_or(true, |e| e.slot != slot));
+        self.shot = self.shot.filter(|(s, _)| *s != slot);
         if self.visible.map_or(false, |e| e.slot == slot) {
             self.visible = None;
         }
@@ -222,12 +304,30 @@ impl Brain {
             return Action::default();
         }
 
-        // ---- vision + graph observation, on the perception cadence ----
-        let perceived = now - self.last_percept >= PERCEPTION_DT;
-        if perceived {
+        // ---- vision: scan on the perception cadence, deliver on latency ----
+        self.flush_sounds(now);
+        let delay = (self.latency_ms / 1000.0).min(LATENCY_MAX);
+        if now - self.last_percept >= PERCEPTION_DT {
             self.last_percept = now;
-            // graph.observe(self) is ServerRuntime's job; the brain only reads.
-            self.visible = self.perception.see(me, players, profile, now, geo);
+            // Pure scan: memory is written only when a sighting is delivered,
+            // so search()/strategy never learn about the future.
+            let seen = self.perception.scan(me, players, profile, now, geo);
+            self.sight_buf.push_back((now, seen));
+            while self.sight_buf.len() > SIGHT_CAP {
+                self.sight_buf.pop_front();
+            }
+        }
+        // graph.observe(self) is ServerRuntime's job; the brain only reads.
+        while self
+            .sight_buf
+            .front()
+            .map_or(false, |(t, _)| t + delay <= now)
+        {
+            let (_, seen) = self.sight_buf.pop_front().unwrap();
+            if let Some(e) = &seen {
+                self.perception.commit(e, now);
+            }
+            self.visible = seen;
             // Grounded feet points only: experience never sees eyes or
             // interpolated positions, and a feet point only exists on the
             // ground — skip mid-air/interp frames entirely.
@@ -242,6 +342,9 @@ impl Brain {
             if self.visible.is_some() {
                 self.last_seen_at = now;
             }
+            // Tactics learning rides the same delayed pipeline.
+            self.tactics
+                .observe(me, self.visible.as_ref(), items, now, geo);
         }
 
         // ---- goal selection, on the strategy cadence (or when sight changes) ----
@@ -257,15 +360,30 @@ impl Brain {
             self.goal =
                 self.strategy
                     .choose(me, self.visible.as_ref(), search, items, profile, now, geo);
-            // Remember a charger goal so we can face it and press IN_USE.
-            self.charger = self
-                .goal
-                .and_then(|g| {
-                    items.iter().find(|it| {
-                        it.available && is_charger(&it.classname) && it.pos.distance(g) < 24.0
+            // Tactical goals: 'shelter' overrides everything except an urgent
+            // heal; other tags override non-urgent goals, combat included,
+            // but never steal the urgent heal trip.
+            let heal_urgent = self.strategy.intent() == "heal";
+            self.tactical_tag = None;
+            if let Some((pos, tag)) = self.tactics.goal(me, self.visible.as_ref(), now, geo) {
+                if tag == "shelter" || !heal_urgent {
+                    self.goal = Some(pos);
+                    self.tactical_tag = Some(tag);
+                }
+            }
+            // Remember a charger goal so we can face it and press IN_USE
+            // (plain strategy goals only: tactical spots are not chargers).
+            self.charger = if self.tactical_tag.is_none() {
+                self.goal
+                    .and_then(|g| {
+                        items.iter().find(|it| {
+                            it.available && is_charger(&it.classname) && it.pos.distance(g) < 24.0
+                        })
                     })
-                })
-                .map(|it| (it.id, it.pos));
+                    .map(|it| (it.id, it.pos))
+            } else {
+                None
+            };
         }
 
         // ---- charger: stand still, face it, hold IN_USE until topped up ----
@@ -283,6 +401,17 @@ impl Brain {
                 return a;
             }
         }
+
+        // ---- tactical button: press IN_USE near usable targets. Urgent
+        // combat (a visible enemy) always outranks it. ----
+        let use_spot =
+            if self.visible.is_none() && !matches!(self.intent(), "heal" | "ambush" | "shelter") {
+                self.tactics
+                    .use_button(me, now, geo)
+                    .filter(|p| me.pos.distance(*p) <= USE_REACH)
+            } else {
+                None
+            };
 
         // ---- steering every frame (personal danger lowers bad edges) ----
         let dest = self.route.steer_with_experience(
@@ -329,13 +458,35 @@ impl Brain {
             profile,
             geo,
         );
+        // Nonlethal hit feedback: the server confirms kills only, so a
+        // visible victim's hurt animation right after our own shot counts as
+        // a hit (rising edge only; hidden health is never read).
+        if let Some(e) = &self.visible {
+            if e.hurt_feedback {
+                if !self.hurt_latch
+                    && self
+                        .shot
+                        .map_or(false, |(s, t)| s == e.slot && now - t <= HIT_WINDOW)
+                {
+                    self.tactics.hit(now);
+                }
+                self.hurt_latch = true;
+            } else {
+                self.hurt_latch = false;
+            }
+            if atk.buttons & combat::IN_ATTACK != 0 {
+                self.shot = Some((e.slot, now));
+            }
+        } else {
+            self.hurt_latch = false;
+        }
 
         // ---- movement ----
         // Holding a learned firing position: stand and scan the view around
         // the arrival heading until the strategy drops the goal. No jumping,
         // no re-pathing — just a slow natural look-around.
-        let holding = !engaged
-            && self.intent() == "position"
+        let holding = (matches!(self.intent(), "shelter" | "cover_reload")
+            || (!engaged && matches!(self.intent(), "position" | "ambush")))
             && self.goal.map_or(false, |g| me.pos.distance(g) < 48.0);
         if holding {
             if self.scan_center.is_nan() {
@@ -398,7 +549,14 @@ impl Brain {
                 on_ground: me.grounded,
                 ducked: me.ducked,
                 on_ladder: me.ladder,
-                threat: self.visible.as_ref().map(|e| e.pos),
+                // Tactical steering (cover/retreat/shelter) and the heal trip
+                // own the evasion: suppress the movement threat strafe; aim
+                // and shooting go on.
+                threat: if self.tactical_tag.is_some() || self.intent() == "heal" {
+                    None
+                } else {
+                    self.visible.as_ref().map(|e| e.pos)
+                },
                 gauss_ready: self.gauss_ready(me),
                 longjump: me.longjump,
             };
@@ -430,6 +588,37 @@ impl Brain {
                         m.side = m.side.clamp(-cap, cap);
                     }
                 }
+                // Learned route jumps, gated hard by alignment so a learned
+                // ordinary jump never fires mid-turn: ordinary edges jump
+                // while running toward the takeoff; longjump edges add the
+                // duck (crouch-jump start) and demand a real run-up speed.
+                if !me.ladder
+                    && me.water == 0
+                    && me.grounded
+                    && m.aim.is_none()
+                    && m.buttons & crate::movement::IN_JUMP == 0
+                {
+                    let lj = self.route.jump_is_longjump();
+                    if lj || self.route.jump_request() {
+                        let to = dest - me.pos;
+                        let to_yaw = angles_from_dir(Vec3::new(to.x, to.y, 0.0)).y;
+                        let err = (to_yaw - face_yaw + 180.0).rem_euclid(360.0) - 180.0;
+                        let speed = Vec3::new(me.velocity.x, me.velocity.y, 0.0).length();
+                        if err.abs() <= JUMP_ALIGN_DEG
+                            && (!lj || me.longjump && speed >= LJ_MIN_SPEED)
+                        {
+                            if lj {
+                                // Two-frame LJ, same as the flat-ground one:
+                                // this frame ducks, the next jumps.
+                                if self.movement.arm_learned_lj() {
+                                    m.buttons |= crate::movement::IN_DUCK;
+                                }
+                            } else {
+                                m.buttons |= crate::movement::IN_JUMP;
+                            }
+                        }
+                    }
+                }
             }
             m
         };
@@ -439,7 +628,24 @@ impl Brain {
         // the IN_JUMP release frame (the engine fires the released shot).
         let fire_bits = crate::combat::IN_ATTACK | crate::combat::IN_ATTACK2;
         let gauss_jump = me.active == WID_GAUSS && motion.aim.is_some();
+        // Active corner view while moving: peek toward the side with more
+        // clearance ahead of the path. View only — the wish move is
+        // re-decomposed onto the path below, motion never rotates away.
+        let corner = if !engaged && !holding && !me.ladder && me.water == 0 && motion.aim.is_none()
+        {
+            self.corner_offset(me, dest, geo, now)
+        } else {
+            0.0
+        };
 
+        // Corner peek may never snap the view: the total emitted yaw change
+        // is bounded by the same turn-rate budget as the body turn, so a
+        // fast turn toward the path simply yields the peek's share.
+        let view_yaw = {
+            let budget = TURN_RATE * dt;
+            let err = (face_yaw + corner - me.yaw + 180.0).rem_euclid(360.0) - 180.0;
+            me.yaw + err.clamp(-budget, budget)
+        };
         // ---- assemble the action ----
         let mut a = Action::default();
         a.angles = if engaged {
@@ -448,18 +654,26 @@ impl Brain {
             // Holding: level view at the smoothed scan yaw.
             Vec3::new(0.0, face_yaw, 0.0)
         } else {
-            // Nobody in sight: face where we actually walk; a standing bot
-            // keeps a neutral view instead of staring at roam waypoints.
+            // Nobody in sight: face where we actually walk (a moving bot adds
+            // the corner peek); a standing bot keeps a neutral view instead of
+            // staring at roam waypoints.
             let v = Vec3::new(me.velocity.x, me.velocity.y, 0.0);
             if v.length_squared() > 100.0 || face_yaw != me.yaw {
                 let ang = angles_from_dir(dest - me.eye);
-                Vec3::new(ang.x, face_yaw, 0.0)
+                Vec3::new(ang.x, view_yaw, 0.0)
             } else {
-                Vec3::new(0.0, face_yaw, 0.0)
+                Vec3::new(0.0, view_yaw, 0.0)
             }
         };
-        a.forward = motion.forward;
-        a.side = motion.side;
+        // Corner view changes only the command angles: re-decompose the wish
+        // move so the body still travels along the intended path.
+        let (walk_f, walk_s) = if view_yaw != face_yaw {
+            recompose(face_yaw, view_yaw - face_yaw, motion.forward, motion.side)
+        } else {
+            (motion.forward, motion.side)
+        };
+        a.forward = walk_f;
+        a.side = walk_s;
         a.up = motion.up;
         a.buttons = motion.buttons | atk.buttons;
         a.selection = atk.selection;
@@ -475,7 +689,48 @@ impl Brain {
             };
             a.selection = None;
         }
+        // Tactical button: face it and press IN_USE; close enough, stop and
+        // press instead of walking past it.
+        if let Some(bp) = use_spot.filter(|_| !gauss_jump) {
+            let ang = angles_from_dir(bp + Vec3::Z * 16.0 - me.eye);
+            a.angles = Vec3::new(ang.x, ang.y, 0.0);
+            a.buttons |= IN_USE;
+            if me.pos.distance(bp) <= USE_CLOSE {
+                a.forward = 0.0;
+                a.side = 0.0;
+                a.up = 0.0;
+            }
+        }
         a
+    }
+
+    /// Peek angle (degrees, +right/-left) toward the side with more clearance
+    /// ahead of the travel direction; zero on open ground and dead ends.
+    fn corner_offset(&self, me: &Player, dest: Vec3, geo: &impl Geometry, now: f32) -> f32 {
+        let d = dest - me.pos;
+        let flat = Vec3::new(d.x, d.y, 0.0);
+        if flat.length() < 96.0 {
+            return 0.0;
+        }
+        let dir = flat / flat.length();
+        let ahead = geo.trace(me.eye, me.eye + dir * CORNER_AHEAD);
+        if ahead.fraction >= 0.95 {
+            return 0.0;
+        }
+        let right = Vec3::new(dir.y, -dir.x, 0.0);
+        let probe = |side: f32| {
+            let v = (dir + right * side * 0.9).normalize();
+            geo.trace(me.eye, me.eye + v * CORNER_AHEAD).fraction
+        };
+        let l = probe(-1.0);
+        let r = probe(1.0);
+        let clear = l.max(r);
+        if clear <= ahead.fraction {
+            return 0.0;
+        }
+        let sign = if l >= r { -1.0 } else { 1.0 };
+        let block = 1.0 - ahead.fraction;
+        sign * CORNER_OFF * block + 8.0 * block * (now * 0.9).sin()
     }
 
     fn gauss_ready(&self, me: &Player) -> bool {

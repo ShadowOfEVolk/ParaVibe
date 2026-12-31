@@ -11,6 +11,11 @@
 //! while `Input::target` is `Some` (the vision layer fills it only when the
 //! enemy is actually visible); wallbang planning is delegated to
 //! `crate::gauss::Gauss`.
+//!
+//! Aim is a substepped spring-damper over view angles: skill sets the top
+//! speed, acceleration limit and damping (low skill swings fast, overshoots
+//! and occasionally jerks on acquisition, then corrects). Integration runs in
+//! fixed 1/120 s substeps so the trajectory is frame-rate independent.
 
 use glam::Vec2;
 use glam::Vec3;
@@ -300,6 +305,17 @@ fn lead(from: Vec3, to: Vec3, target_vel: Vec3, speed: f32) -> Vec3 {
     to + target_vel * t
 }
 
+/// Stable pseudo-random seed for the occasional acquisition jerk: derived
+/// only from the entity id and the acquisition time, no rng and no state.
+fn jerk_seed(entity: i32, now: f32) -> u64 {
+    let mut h = (entity as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (now.to_bits() as u64).rotate_left(32);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h
+}
+
 /// Combat state machine: aiming, weapon choice and trigger control.
 pub struct Combat {
     gauss: Gauss,
@@ -320,6 +336,8 @@ pub struct Combat {
     next_snark_at: f32,
     next_satchel_at: f32,
     next_trap_at: f32,
+    /// Angular velocity of the aim swing (deg/s), integrated by `track`.
+    aim_vel: Vec2,
     /// A thrown, undetonated satchel: (point, thrown_at).
     satchel: Option<(Vec3, f32)>,
     /// Placing a tripmine: wall point to face while placing.
@@ -340,6 +358,7 @@ impl Default for Combat {
             acquired_at: f32::NEG_INFINITY,
             last_shot_at: f32::NEG_INFINITY,
             fire_ok_at: f32::NEG_INFINITY,
+            aim_vel: Vec2::ZERO,
             charge: 0.0,
             next_nade_at: f32::NEG_INFINITY,
             next_snark_at: f32::NEG_INFINITY,
@@ -448,11 +467,13 @@ impl Combat {
         }
 
         // ---- target memory (visible frames only) ----
+        let mut new_target = false;
         if let Some(t) = input.target {
             if self.seen_entity != Some(t.entity) {
                 // New enemy: reset trigger and any spun-up charge.
                 self.acquired_at = input.now;
                 self.charge = 0.0;
+                new_target = true;
             }
             self.seen_entity = Some(t.entity);
             self.seen_at = input.now;
@@ -536,15 +557,27 @@ impl Combat {
         };
         let desired_angles = angles_from_dir(aim_point - input.eye);
 
-        // ---- human aim: capped speed + proportional easing, skill scaled ----
+        // ---- human aim: skill-scaled spring over view angles ----
         let max_speed = 180.0 + profile.aim as f32 * 60.0;
-        let gain = 0.35 + profile.aim as f32 * 0.05;
         let dp = angle_delta(self.aim.x, desired_angles.x);
         let dy = angle_delta(self.aim.y, desired_angles.y);
         let err = (dp * dp + dy * dy).sqrt();
-        let step_p = (dp * gain).clamp(-max_speed * dt, max_speed * dt);
-        let step_y = (dy * gain).clamp(-max_speed * dt, max_speed * dt);
-        self.aim = Vec2::new(self.aim.x + step_p, self.aim.y + step_y);
+        if new_target && err > 5.0 {
+            // Swinging onto a fresh target carries momentum: low skill swings
+            // fast and past the mark, occasionally with a lateral jerk that
+            // must be corrected before the trigger settles.
+            let s = profile.aim as f32;
+            let aggress = (0.85 - s * 0.055).max(0.15);
+            let mut vel = Vec2::new(dp.signum(), dy.signum()) * max_speed * aggress;
+            let seed = jerk_seed(self.seen_entity.unwrap_or(0), input.now);
+            if seed % 4 != 0 {
+                let ang = (((seed >> 8) % 360) as f32).to_radians();
+                let mag = max_speed * 0.2 * (1.1 - s * 0.08).max(0.1);
+                vel += Vec2::new(ang.cos(), ang.sin()) * mag;
+            }
+            self.aim_vel = vel;
+        }
+        self.track(desired_angles, profile, dt);
         atk.angles = self.aim;
 
         if !active || needs_reload {
@@ -586,6 +619,36 @@ impl Combat {
         atk.buttons |= self.fire_buttons(&input, desired, dist, input.eye);
         self.last_shot_at = input.now;
         atk
+    }
+
+    /// Spring-damper aim tracking: acceleration is limited for smooth swings,
+    /// velocity at the skill-scaled max speed, damping grows with skill
+    /// (critically damped at aim 10, so the top skill never overshoots).
+    /// Substepped at fixed 1/120 s: the trajectory does not depend on tick rate.
+    fn track(&mut self, desired: Vec2, profile: &Profile, dt: f32) {
+        let s = profile.aim as f32;
+        let max_speed = 180.0 + s * 60.0;
+        let max_accel = 3000.0 + s * 400.0;
+        let wn = 9.0 + s * 0.8;
+        let zeta = (0.6 + s * 0.04).min(1.0);
+        let mut left = dt;
+        while left > 1e-6 {
+            let step = left.min(1.0 / 120.0);
+            left -= step;
+            let dp = angle_delta(self.aim.x, desired.x);
+            let dy = angle_delta(self.aim.y, desired.y);
+            let mut ax = wn * wn * dp - 2.0 * zeta * wn * self.aim_vel.x;
+            let mut ay = wn * wn * dy - 2.0 * zeta * wn * self.aim_vel.y;
+            let al = (ax * ax + ay * ay).sqrt();
+            if al > max_accel {
+                ax *= max_accel / al;
+                ay *= max_accel / al;
+            }
+            self.aim_vel.x = (self.aim_vel.x + ax * step).clamp(-max_speed, max_speed);
+            self.aim_vel.y = (self.aim_vel.y + ay * step).clamp(-max_speed, max_speed);
+            self.aim.x += self.aim_vel.x * step;
+            self.aim.y += self.aim_vel.y * step;
+        }
     }
 
     /// Weapon to hold this tick: satchel detonation first, then utilities,
@@ -1544,5 +1607,126 @@ mod tests {
         inp.weapon = "weapon_crowbar";
         let atk = c.step(inp, &p, &Clear);
         assert_eq!(atk.selection, Some("weapon_handgrenade"));
+    }
+
+    /// Aim-only scenario: a 357 at a stationary enemy sitting `yaw` degrees
+    /// off the current view. Returns the yaw of every tick.
+    fn aim_sim(skill: u8, yaw: f32, entity: i32, hz: u32, dur: f32) -> Vec<f32> {
+        let mut c = Combat::default();
+        let p = profile(skill, 5);
+        let ammo = [Ammo {
+            classname: "weapon_357",
+            clip: 6,
+            reserve: 30,
+            secondary: 0,
+        }];
+        let mut out = Vec::new();
+        let dt = 1.0 / hz as f32;
+        let mut now = 10.0;
+        let rad = yaw.to_radians();
+        let target = Target {
+            entity,
+            origin: Vec3::new(600.0 * rad.cos(), 600.0 * rad.sin(), 0.0),
+            velocity: Vec3::ZERO,
+        };
+        for _ in 0..(dur * hz as f32) as usize {
+            let mut inp = input(now, 0.0, Some(target), &ammo);
+            inp.has_gauss = false;
+            inp.cells = 0.0;
+            inp.weapon = "weapon_357";
+            let atk = c.step(inp, &p, &Clear);
+            out.push(atk.angles.y);
+            now += dt;
+        }
+        out
+    }
+
+    #[test]
+    fn aim_trajectory_is_frame_rate_independent() {
+        let fast = aim_sim(5, 60.0, 1, 100, 3.0);
+        let slow = aim_sim(5, 60.0, 1, 50, 3.0);
+        assert!((fast[fast.len() - 1] - slow[slow.len() - 1]).abs() < 0.2);
+        assert!((fast[fast.len() - 1] - 60.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn low_skill_overshoots_high_skill_does_not() {
+        let low = aim_sim(2, 60.0, 1, 100, 1.5);
+        let high = aim_sim(10, 60.0, 1, 100, 1.5);
+        assert!(
+            low.iter().cloned().fold(0.0f32, f32::max) > 60.5,
+            "low skill must swing past the mark"
+        );
+        assert!(
+            high.iter().all(|y| *y <= 60.05),
+            "aim 10 must be critically damped, max={}",
+            high.iter().cloned().fold(0.0f32, f32::max)
+        );
+        assert!((high[high.len() - 1] - 60.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn acquisition_jerk_corrects_itself() {
+        let ys = aim_sim(5, 60.0, 1, 100, 1.5);
+        // The acquisition jerk visibly displaces the aim early...
+        let early = ys[..30]
+            .iter()
+            .fold(0.0f32, |m, y| m.max((*y - 60.0).abs()));
+        assert!(
+            early > 5.0,
+            "acquisition error must be visible, got {early}"
+        );
+        // ...and the correction settles back onto the target.
+        assert!((ys[ys.len() - 1] - 60.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn partial_clip_reloads_only_when_safe() {
+        let p = profile(9, 9);
+        let partial = [Ammo {
+            classname: "weapon_357",
+            clip: 1,
+            reserve: 30,
+            secondary: 0,
+        }];
+        // Engaged with a partial clip: keep fighting.
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(600.0, 1)), &partial);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_357";
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.buttons & IN_RELOAD, 0, "never reload while engaged");
+        // Safe after the engagement (enemy memory expired): top up.
+        // The 357 is still the gun in hand (gauss out of cells).
+        let mut safe = input(13.0, 0.0, None, &partial);
+        safe.has_gauss = false;
+        safe.cells = 0.0;
+        safe.weapon = "weapon_357";
+        let atk = c.step(safe, &p, &Clear);
+        assert_eq!(
+            atk.buttons & IN_RELOAD,
+            IN_RELOAD,
+            "partial clip must reload while safe"
+        );
+        // A half-full clip is not worth the reload window.
+        let half = [Ammo {
+            classname: "weapon_357",
+            clip: 3,
+            reserve: 30,
+            secondary: 0,
+        }];
+        let mut c = Combat::default();
+        let mut engaged = input(10.0, 0.0, Some(enemy(600.0, 1)), &half);
+        engaged.has_gauss = false;
+        engaged.cells = 0.0;
+        engaged.weapon = "weapon_357";
+        c.step(engaged, &p, &Clear);
+        let mut safe = input(13.0, 0.0, None, &half);
+        safe.has_gauss = false;
+        safe.cells = 0.0;
+        safe.weapon = "weapon_357";
+        let atk = c.step(safe, &p, &Clear);
+        assert_eq!(atk.buttons & IN_RELOAD, 0, "half clip stays loaded");
     }
 }

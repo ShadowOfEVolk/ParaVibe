@@ -22,7 +22,7 @@ use xash3d_ffi::server::{
     DLL_FUNCTIONS, TraceResult, edict_t, enginefuncs_s, entvars_t, globalvars_t,
 };
 
-use crate::plugin::{inventory, with_weapon};
+use crate::plugin::{hash, hurt_feedback, inventory, with_weapon};
 use crate::world::{Action, Geometry, Item, Player, Profile, Trace};
 
 /// SayText on-the-wire budget: 1 sender byte + name/message/newline + NUL.
@@ -53,6 +53,7 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(enginefuncs_s, pfnIndexOfEdict) == 284);
     const _: () = assert!(offset_of!(enginefuncs_s, pfnRunPlayerMove) == 416);
     const _: () = assert!(offset_of!(enginefuncs_s, pfnAddServerCommand) == 560);
+    const _: () = assert!(offset_of!(enginefuncs_s, pfnGetPlayerStats) == 556);
     const _: () = assert!(size_of::<enginefuncs_s>() >= 632);
     // Prefix copy through pfnAddServerCommand inclusive: 560 + 4.
     const _: () = assert!(EF_PREFIX == 564);
@@ -66,6 +67,14 @@ mod layout_asserts {
 const EF_PREFIX: usize =
     std::mem::offset_of!(enginefuncs_s, pfnAddServerCommand) + std::mem::size_of::<*mut c_void>();
 const EF_SIZE: usize = std::mem::size_of::<enginefuncs_s>();
+// pfnGetPlayerStats (real ping) must stay inside the copied prefix: 556 < 564.
+const _: () = assert!(std::mem::offset_of!(enginefuncs_s, pfnGetPlayerStats) < EF_PREFIX);
+
+/// HLSDK spawnflag 256 shared by doors and buttons: `SF_DOOR_USE_ONLY`
+/// ("door must be opened by player's use button") and, misnamed,
+/// `SF_BUTTON_TOUCH_ONLY` (a touch button that *also* fires on use) — the
+/// use-capable variant of the brush in either case.
+const BRUSH_USE_ONLY: i32 = 256;
 
 /// Our owned copy of the table prefix, viewed as the enginefuncs struct.
 fn ef() -> &'static enginefuncs_s {
@@ -368,6 +377,8 @@ pub fn players() -> Vec<Player> {
             fake: v.flags & FL_FAKECLIENT != 0,
             proxy: v.flags & FL_PROXY != 0,
             spectator: observer,
+            identity: identity_key(e),
+            hurt_feedback: hurt_feedback(slot) || v.dmg_take > 0.0,
         });
     }
     out
@@ -387,6 +398,109 @@ fn has_longjump(e: *mut edict_t) -> bool {
     !v.is_null() && unsafe { CStr::from_ptr(v) }.to_bytes() == b"1"
 }
 
+/// Real client ping in ms, straight from `pfnGetPlayerStats` (GoldSrc ABI,
+/// offset 556 — inside the copied engine-table prefix, see the layout
+/// asserts). `None` when the slot has no connected client. Fake clients
+/// report whatever the engine itself tracks (0): no invented data.
+pub fn ping_ms(slot: i32) -> Option<i32> {
+    if !ready() || !(1..=max_clients()).contains(&slot) {
+        return None;
+    }
+    let e = pe(slot);
+    if is_free(e) {
+        return None;
+    }
+    let mut ping: c_int = 0;
+    let mut loss: c_int = 0;
+    eng!(pfnGetPlayerStats(e, &mut ping, &mut loss));
+    (ping >= 0).then_some(ping)
+}
+
+/// Stable nonzero identity hash of a client's name (FNV-1a 64 over the raw
+/// name bytes; the plaintext never leaves this file). 0 = no id (no such
+/// client or empty name).
+#[cfg(test)]
+pub fn opponent_key(slot: i32) -> u64 {
+    if !ready() || !(1..=max_clients()).contains(&slot) {
+        return 0;
+    }
+    let e = pe(slot);
+    if is_free(e) {
+        return 0;
+    }
+    identity_key(e)
+}
+
+/// FNV-1a 64 over a client's name: info-key value first (what the scoreboard
+/// shows), netname string index as the rare fallback. Allocation-free on the
+/// info-key path; 0 when there is no name at all.
+fn identity_key(e: *mut edict_t) -> u64 {
+    let buf = eng!(pfnGetInfoKeyBuffer(e));
+    let v = eng!(pfnInfoKeyValue(buf as *const c_char, c"name".as_ptr()));
+    let bytes = if v.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: engine info buffer values are stable NUL-terminated.
+        unsafe { CStr::from_ptr(v) }.to_bytes()
+    };
+    if bytes.is_empty() {
+        // Fallback path only: one String, hashed straight away.
+        let net = str_from_index(unsafe { (*e).v.netname });
+        if net.is_empty() {
+            return 0;
+        }
+        return nonzero(hash(net.as_bytes()));
+    }
+    nonzero(hash(bytes))
+}
+
+/// Guarantees the nonzero contract even for the (2^-64) all-zero FNV output.
+fn nonzero(h: u64) -> u64 {
+    if h == 0 { 1 } else { h }
+}
+
+/// USE-key capability of a brush entity: buttons always answer the use key,
+/// doors only with HLSDK `SF_DOOR_USE_ONLY` (256) — touch doors open by
+/// walking into them, not by pressing use.
+fn brush_usable(class: &[u8], spawnflags: i32) -> bool {
+    spawnflags & BRUSH_USE_ONLY != 0 || !(class == b"func_door" || class == b"func_door_rotating")
+}
+
+/// A brush entity at rest is idle (the engine zeroes velocity/avelocity
+/// exactly); anything moving is mid open/close animation and busy.
+fn at_rest(velocity: Vec3, avelocity: Vec3) -> bool {
+    velocity == Vec3::ZERO && avelocity == Vec3::ZERO
+}
+
+/// What engine::items lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Pickup,
+    Charger,
+    Brush,
+}
+
+/// Classnames are compared as C bytes, never materialized for non-items.
+fn classify(class: &[u8]) -> Option<Kind> {
+    if class.starts_with(b"weapon_")
+        || class.starts_with(b"ammo_")
+        || class.starts_with(b"item_")
+        || class == b"weaponbox"
+    {
+        Some(Kind::Pickup)
+    } else if class == b"func_recharge" || class == b"func_healthcharger" {
+        Some(Kind::Charger)
+    } else if class == b"func_button"
+        || class == b"func_rot_button"
+        || class == b"func_door"
+        || class == b"func_door_rotating"
+    {
+        Some(Kind::Brush)
+    } else {
+        None
+    }
+}
+
 /// Pickups and usable brush stations. `id` is the entity index (1-based),
 /// consistent with `Trace.hit`. Classnames are compared as C bytes and only
 /// materialized into `String` for actual items, never per entity.
@@ -394,20 +508,6 @@ fn has_longjump(e: *mut edict_t) -> bool {
 pub fn items() -> Vec<Item> {
     if !ready() {
         return Vec::new();
-    }
-    // (is_charger: brush entity; pev->frame == 1 when drained, 0 when usable)
-    fn classify(class: &[u8]) -> Option<bool> {
-        if class.starts_with(b"weapon_")
-            || class.starts_with(b"ammo_")
-            || class.starts_with(b"item_")
-            || class == b"weaponbox"
-        {
-            Some(false)
-        } else if class == b"func_recharge" || class == b"func_healthcharger" {
-            Some(true)
-        } else {
-            None
-        }
     }
     let mut out = Vec::new();
     for idx in max_clients() + 1..gp().maxEntities {
@@ -426,18 +526,21 @@ pub fn items() -> Vec<Item> {
         }
         // SAFETY: engine string base entries are stable NUL-terminated.
         let class = unsafe { CStr::from_ptr(raw) }.to_bytes();
-        let Some(is_charger) = classify(class) else {
+        let Some(kind) = classify(class) else {
             continue;
         };
         // HLSDK sets pev->frame = 1 when a charger is drained (m_iJuice <= 0)
         // and frame = 0 again on recharge — frame == 0 means usable.
-        let available = v.solid != SOLID_NOT && (!is_charger || v.frame == 0.0);
-        // Chargers are brush models: their usable spot is the bbox center;
-        // pickups sit at origin.
-        let pos = if is_charger {
-            (v.absmin + v.absmax) * 0.5
-        } else {
-            v.origin
+        let available = match kind {
+            Kind::Pickup => v.solid != SOLID_NOT,
+            Kind::Charger => v.solid != SOLID_NOT && v.frame == 0.0,
+            Kind::Brush => brush_usable(class, v.spawnflags) && at_rest(v.velocity, v.avelocity),
+        };
+        // Pickups sit at origin; chargers and brush entities are BSP models:
+        // their usable spot is the real BSP center (bbox midpoint).
+        let pos = match kind {
+            Kind::Pickup => v.origin,
+            Kind::Charger | Kind::Brush => (v.absmin + v.absmax) * 0.5,
         };
         out.push(Item {
             id: idx,
@@ -913,6 +1016,60 @@ mod tests {
     }
 
     #[test]
+    fn item_classification() {
+        assert_eq!(classify(b"weapon_crowbar"), Some(Kind::Pickup));
+        assert_eq!(classify(b"ammo_9mm"), Some(Kind::Pickup));
+        assert_eq!(classify(b"item_healthkit"), Some(Kind::Pickup));
+        assert_eq!(classify(b"weaponbox"), Some(Kind::Pickup));
+        assert_eq!(classify(b"func_healthcharger"), Some(Kind::Charger));
+        assert_eq!(classify(b"func_recharge"), Some(Kind::Charger));
+        assert_eq!(classify(b"func_button"), Some(Kind::Brush));
+        assert_eq!(classify(b"func_rot_button"), Some(Kind::Brush));
+        assert_eq!(classify(b"func_door"), Some(Kind::Brush));
+        assert_eq!(classify(b"func_door_rotating"), Some(Kind::Brush));
+        assert_eq!(classify(b"func_wall"), None);
+        assert_eq!(classify(b"ambient_generic"), None);
+        assert_eq!(classify(b""), None);
+    }
+
+    #[test]
+    fn doors_need_use_only_flag_buttons_always() {
+        // Touch door: opens by walking through, never by pressing use.
+        assert!(!brush_usable(b"func_door", 0));
+        assert!(brush_usable(b"func_door", BRUSH_USE_ONLY));
+        assert!(brush_usable(b"func_door_rotating", BRUSH_USE_ONLY));
+        assert!(brush_usable(b"func_door_rotating", 0) == false);
+        // Buttons answer the use key regardless of their spawnflags.
+        assert!(brush_usable(b"func_button", 0));
+        assert!(brush_usable(b"func_button", BRUSH_USE_ONLY));
+        assert!(brush_usable(b"func_rot_button", 0));
+        // Idle detection: any nonzero velocity or avelocity means busy.
+        assert!(!at_rest(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO));
+        assert!(!at_rest(Vec3::ZERO, Vec3::new(0.5, 0.0, 0.0)));
+        assert!(at_rest(Vec3::ZERO, Vec3::ZERO));
+    }
+
+    #[test]
+    fn identity_hash_is_stable_fnv() {
+        // Known FNV-1a 64 vectors through the shared plugin hash.
+        assert_eq!(hash(b""), 0xcbf29ce484222325);
+        assert_eq!(hash(b"a"), 0xaf63dc4c8601ec8c);
+        assert_eq!(hash(b"name"), 0xc4bcadba8e631b86);
+        // Nonzero contract survives even the degenerate all-zero digest.
+        assert_eq!(nonzero(0), 1);
+        assert_eq!(nonzero(42), 42);
+    }
+
+    #[test]
+    fn ping_and_identity_are_inert_without_engine() {
+        assert_eq!(ping_ms(1), None);
+        assert_eq!(ping_ms(0), None);
+        assert_eq!(ping_ms(33), None);
+        assert_eq!(opponent_key(1), 0);
+        assert_eq!(opponent_key(0), 0);
+    }
+
+    #[test]
     fn unready_calls_are_inert() {
         assert_eq!(time(), 0.0);
         assert_eq!(max_clients(), 0);
@@ -926,5 +1083,8 @@ mod tests {
         assert_eq!(t.end, d.end);
         assert_eq!(t.normal, d.normal);
         assert_eq!((t.start_solid, t.all_solid, t.hit), (false, false, 0));
+        // Player-derived views stay inert too.
+        assert_eq!(ping_ms(1), None);
+        assert_eq!(opponent_key(1), 0);
     }
 }

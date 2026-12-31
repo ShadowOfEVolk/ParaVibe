@@ -124,6 +124,19 @@ pub struct Movement {
 }
 
 impl Movement {
+    /// Arm the longjump state machine for a learned route LJ edge. The brain
+    /// calls this right after `step` and adds IN_DUCK itself (frame 1); the
+    /// machine emits IN_DUCK|IN_JUMP on the next grounded frame (frame 2) —
+    /// the same two-frame sequence the flat-ground LJ uses. Returns false
+    /// when the machine is busy or still on cooldown.
+    pub(crate) fn arm_learned_lj(&mut self) -> bool {
+        if self.lj == Lj::Armed || self.lj_cd > 0.0 {
+            return false;
+        }
+        self.lj = Lj::Armed;
+        self.lj_cd = LJ_COOLDOWN;
+        true
+    }
     /// Decide this frame's client command from perception and world geometry.
     pub fn step(&mut self, input: &Input, geo: &impl Geometry) -> Motion {
         let dt = input.dt.max(1e-4);
@@ -653,6 +666,33 @@ fn safe_gauss_landing(geo: &impl Geometry, from: Vec3, dir: Vec3, duck: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Learned LJ: frame 1 ducks (the brain adds the bit after arming),
+    /// frame 2 ducks+jumps, then the machine is consumed.
+    #[test]
+    fn learned_lj_is_duck_then_duck_jump() {
+        let mut mv = Movement::default();
+        let input = Input {
+            destination: Vec3::new(600.0, 0.0, 0.0),
+            max_speed: 320.0,
+            ..Input::default()
+        };
+        let geo = Mock::flat();
+        let m1 = mv.step(&input, &geo);
+        assert_eq!(m1.buttons & IN_JUMP, 0);
+        assert!(mv.arm_learned_lj(), "machine must arm when idle");
+        let f1 = m1.buttons | IN_DUCK;
+        assert_eq!(f1 & IN_JUMP, 0, "frame 1 ducks without jumping");
+        let m2 = mv.step(&input, &geo);
+        assert_ne!(m2.buttons & IN_DUCK, 0, "frame 2 keeps the duck");
+        assert_ne!(m2.buttons & IN_JUMP, 0, "frame 2 jumps");
+        assert_eq!(
+            mv.step(&input, &geo).buttons & IN_JUMP,
+            0,
+            "machine consumed after frame 2"
+        );
+        assert!(!mv.arm_learned_lj(), "cooldown blocks an immediate re-arm");
+    }
     use crate::combat::{IN_ATTACK, IN_ATTACK2};
     use crate::world::Trace;
 

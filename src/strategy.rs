@@ -216,18 +216,28 @@ impl Strategy {
     ) -> Option<Vec3> {
         let w = weights(profile);
 
-        // Observe item availability, but only for items in line of sight;
-        // positions are static map knowledge, availability is not.
+        // Map controls are learned separately; never spend supply memory on them.
         for it in items {
-            let los = geo.trace(me.eye, it.pos);
-            if los.start_solid || los.fraction < 1.0 {
+            if matches!(
+                it.classname.as_str(),
+                "func_button" | "func_rot_button" | "func_door" | "func_door_rotating"
+            ) {
                 continue;
             }
+            let los = geo.trace(me.eye, it.pos);
+            if los.start_solid || (los.fraction < 1.0 && los.hit != it.id) {
+                continue;
+            }
+            // Feed location knowledge and respawn-interval learning; only
+            // genuinely seen items ever enter it (no omniscience).
+            self.experience
+                .observe_item(it.pos, &it.classname, it.available, now);
             if it.available {
                 self.next_ready.remove(&it.id);
             } else if !self.next_ready.contains_key(&it.id) {
-                self.next_ready
-                    .insert(it.id, now + supplies::respawn_time(&it.classname));
+                let learned = self.experience.respawn_interval(it.pos, &it.classname);
+                let interval = learned.unwrap_or_else(|| supplies::respawn_time(&it.classname));
+                self.next_ready.insert(it.id, now + interval);
             }
         }
 
@@ -454,6 +464,13 @@ impl Strategy {
             // Dead items cost nothing: filter before the expensive hull.
             let raw = supplies::value(it, me, profile);
             if raw <= 0.0 {
+                continue;
+            }
+            // Learned map knowledge only: a never-seen pickup behind a wall
+            // does not exist for us; remembered spots survive occlusion, and
+            // availability is never inferred while hidden (cheap early out:
+            // unknown spots cost no trace at all here).
+            if !self.experience.knows_item(it.pos, &it.classname) {
                 continue;
             }
             let heal = is_health_item(&it.classname);
@@ -809,8 +826,8 @@ mod tests {
         let mut m = me();
         m.health = 50.0;
         let taken = [item(5, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), false)];
-        // Seen taken in LOS at t=1: healthkit respawns after 20s, not ready
-        // before 21s.
+        // Seen taken in LOS at t=1: gated by the 30s healthkit window.
+        // Back in the open and stocked again, it attracts immediately.
         assert!(
             s.choose(&m, None, None, &taken, &profile(), 1.0, &open())
                 .is_none()
@@ -853,19 +870,106 @@ mod tests {
     }
 
     #[test]
-    fn hidden_taken_item_still_attracts() {
+    fn never_seen_items_are_ignored_and_remembered_after_occlusion() {
         let mut s = Strategy::default();
         let mut m = me();
         m.health = 50.0;
-        // Taken item behind a wall: availability not observable, assume there.
         let geo = StubGeo {
             wall_x: Some(100.0),
             hazard: None,
         };
+        let open = StubGeo {
+            wall_x: None,
+            hazard: None,
+        };
+        // Taken item behind a wall, never seen: no map omniscience — it does
+        // not exist for us.
         let items = [item(5, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), false)];
         assert!(
             s.choose(&m, None, None, &items, &profile(), 1.0, &geo)
+                .is_none()
+        );
+        // Seen once in the open, then occluded: the spot is remembered and
+        // still attracts (no hidden availability check involved).
+        let avail = [item(5, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), true)];
+        assert!(
+            s.choose(&m, None, None, &avail, &profile(), 2.0, &open)
                 .is_some()
+        );
+        assert!(
+            s.choose(&m, None, None, &avail, &profile(), 3.0, &geo)
+                .is_some(),
+            "remembered spot attracts after occlusion"
+        );
+        // Seen taken in LOS, then hidden: availability is never inferred
+        // while hidden; the timer from the sighting keeps gating it.
+        let taken = [item(5, "item_healthkit", Vec3::new(200.0, 0.0, 0.0), false)];
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 4.0, &open)
+                .is_none(),
+            "seen taken: not ready yet"
+        );
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 5.0, &geo)
+                .is_none(),
+            "hidden stays gated by the LOS respawn timer"
+        );
+        // Default healthkit window is 30s (ready at 34): still blocked at 25,
+        // the remembered spot attracts once the window expires at 35. A close
+        // enough approach (ETA within the remaining lead) may leave earlier.
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 25.0, &geo)
+                .is_none(),
+            "still inside the LOS respawn window"
+        );
+        assert!(
+            s.choose(&m, None, None, &taken, &profile(), 35.0, &geo)
+                .is_some(),
+            "past the learned window the remembered spot attracts again"
+        );
+    }
+
+    #[test]
+    fn learned_respawn_interval_replaces_the_default() {
+        let mut s = Strategy::default();
+        let mut m = me();
+        m.health = 50.0;
+        let open = StubGeo {
+            wall_x: None,
+            hazard: None,
+        };
+        let spot = Vec3::new(200.0, 0.0, 0.0);
+        let it = |a| [item(5, "item_healthkit", spot, a)];
+        // Learn a ~10s respawn cycle for this spot (default would be 20s):
+        // two cycles watched continuously at the 0.4s drive cadence.
+        for (gone, back) in [(11.0, 21.0), (31.0, 41.0)] {
+            let mut t = gone - 1.0;
+            while t < back {
+                s.experience
+                    .observe_item(spot, "item_healthkit", t < gone, t);
+                t += 0.4;
+            }
+            s.experience
+                .observe_item(spot, "item_healthkit", true, back);
+        }
+        assert!(
+            s.experience
+                .respawn_interval(spot, "item_healthkit")
+                .is_some()
+        );
+        // Seen taken at t=50: learned ~10s window makes it ready ~60, not 70.
+        m.health = (m.health + 3.0).min(100.0);
+        let _ = s.choose(&m, None, None, &it(false), &profile(), 50.0, &open);
+        let gone = [item(5, "item_healthkit", spot, false)];
+        assert!(
+            s.choose(&m, None, None, &gone, &profile(), 55.0, &open)
+                .is_none(),
+            "still gated just after taking"
+        );
+        assert!(
+            s.choose(&m, None, None, &gone, &profile(), 61.0, &open)
+                .is_some(),
+            "learned interval opens the window earlier than the default"
         );
     }
 

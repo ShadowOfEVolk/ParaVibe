@@ -9,9 +9,14 @@
 //!
 //! # API
 //! - `Graph::default()` — empty graph; `graph.len()` — node count.
-//! - `graph.observe(slot, pos, grounded, now, &geo)` — learn from any
+//! - `graph.observe(slot, pos, grounded, on_ladder, now, &geo)` — learn from any
 //!   player/bot slot; grounded positions become nodes, verified transitions
 //!   become edges (flagged longjump when the gap exceeds ~170 units).
+//!   Grounded -> airborne -> grounded traces learn jump edges (FLAG_JUMP,
+//!   FLAG_LONGJUMP when the gap needs a longjump) from two or more observed
+//!   traversals of the same arc; teleports, ladders and dangerous landings
+//!   are rejected. `Route::jump_request` / `Route::jump_is_longjump` tell
+//!   the brain when the route's next segment needs a jump.
 //! - `graph.forget(slot)` — drop a slot's tracker.
 //! - `graph.danger(pos, damage, now)` — damage memory (decays in ~2 min);
 //!   match-local, never persisted (server time resets between matches).
@@ -61,6 +66,26 @@ const NODE_MERGE_DIST_SQ: f32 = 24.0 * 24.0;
 /// Horizontal gap above which an edge requires a longjump.
 const LONGJUMP_DIST: f32 = 170.0;
 const FLAG_LONGJUMP: u8 = 1;
+/// Edge whose traversal needs a jump (ordinary hop or longjump).
+const FLAG_JUMP: u8 = 2;
+/// Widest gap a longjump can cross (movement.rs LJ ceiling): wider arcs are
+/// impossible, so they are never learned.
+const JUMP_MAX_GAP: f32 = 320.0;
+/// Maximum upward rise a jump arc can cover (jump apex ~45u, crouch-jump ~64).
+const JUMP_MAX_RISE: f32 = 64.0;
+/// Minimum horizontal gap for a distinct jump edge: shorter gaps are plain
+/// walking transitions.
+const JUMP_MIN_GAP: f32 = 64.0;
+/// Longest airborne window that can still be a jump (not falling off a cliff
+/// or disconnecting): 3 s covers even the slowest long arcs.
+const JUMP_MAX_AIR_TIME: f32 = 3.0;
+/// Distinct observed traversals required before a jump edge is trusted.
+const JUMP_MIN_EVIDENCE: u32 = 2;
+/// Bounded cap on stored per-arc evidence counters.
+const JUMP_EVIDENCE_CAP: usize = 256;
+/// Distance from the takeoff node within which the route requests the jump
+/// (takeoff snap distance, held while the bot lines up and takes off).
+const JUMP_REQUEST_DIST: f32 = 36.0;
 /// Minimum hull-trace fraction for an edge to count as connected.
 const CONNECT_FRACTION: f32 = 0.95;
 /// Horizontal speed (units/s) above which a transition is a teleport
@@ -138,11 +163,30 @@ struct Edge {
     flags: u8,
 }
 
+/// Takeoff record for a grounded -> airborne -> grounded trace: where the
+/// slot left the ground, whether any part of the flight touched a ladder.
+#[derive(Clone, Copy, Debug, Default)]
+struct AirTrace {
+    node: u32,
+    pos: Vec3,
+    time: f32,
+    ladder: bool,
+    /// Mid-flight teleport-speed move seen: the arc is physically impossible.
+    bad: bool,
+}
+
 #[derive(Clone, Debug)]
 struct SlotState {
     node: u32,
     pos: Vec3,
     time: f32,
+    /// Set while the slot is airborne: the last grounded spot it left.
+    air: Option<AirTrace>,
+}
+
+fn airborne_warp(delta: Vec3, dt: f32) -> bool {
+    let limit = TELEPORT_SPEED * dt;
+    dt <= 0.0 || delta.truncate().length_squared() > limit * limit || delta.z.abs() > limit
 }
 
 /// Observed navigation graph for one map.
@@ -157,6 +201,10 @@ pub struct Graph {
     /// Damage memory per cell: (accumulated damage, time of last hit).
     danger: HashMap<(i32, i32, i32), (f32, f32)>,
     slots: HashMap<i32, SlotState>,
+    /// Observed traversals per arc (takeoff, landing): a jump edge is only
+    /// trusted after JUMP_MIN_EVIDENCE distinct traversals. Bounded, and
+    /// never persisted: a loaded graph's jump edges were already vetted.
+    jump_evidence: HashMap<(u32, u32), u32>,
 }
 
 impl Graph {
@@ -190,14 +238,13 @@ impl Graph {
         id
     }
 
-    fn add_edge(&self, from: u32, to: u32, longjump: bool) {
+    fn add_edge(&self, from: u32, to: u32, flags: u8) {
         let dist = self.nodes[from as usize]
             .pos
             .distance(self.nodes[to as usize].pos);
         if dist < f32::EPSILON {
             return;
         }
-        let flags = if longjump { FLAG_LONGJUMP } else { 0 };
         let mut edges = self.edges.borrow_mut();
         // Prefer the cheaper direction if the reverse edge already exists.
         let entry = edges
@@ -228,7 +275,7 @@ impl Graph {
         let longjump = horizontal > LONGJUMP_DIST;
         let t = geo.hull(a, b, false);
         if !t.all_solid && t.fraction >= CONNECT_FRACTION && !geo.hazardous(t.end) {
-            self.add_edge(from, to, longjump);
+            self.add_edge(from, to, if longjump { FLAG_LONGJUMP } else { 0 });
         } else {
             // The segment is blocked in this direction; the reverse segment is
             // the same line, so the opposite edge is stale too.
@@ -237,24 +284,105 @@ impl Graph {
         }
     }
 
+    /// Evaluate a completed grounded -> airborne -> grounded trace and, when
+    /// it is a plausible, safe, repeated jump arc, record the jump edge.
+    /// Returns true when the trace is a candidate jump arc at all (so the
+    /// straight-hull transition check must not run and remove the edge).
+    fn learn_jump(
+        &mut self,
+        air: AirTrace,
+        landing: u32,
+        pos: Vec3,
+        on_ladder: bool,
+        now: f32,
+        geo: &impl Geometry,
+    ) -> bool {
+        if air.ladder || air.bad || on_ladder || air.node == landing {
+            return false;
+        }
+        let dt = now - air.time;
+        if dt <= 0.0 || dt > JUMP_MAX_AIR_TIME {
+            return false;
+        }
+        let takeoff = self.nodes[air.node as usize].pos;
+        let mv = pos - air.pos;
+        let dh = Vec3::new(mv.x, mv.y, 0.0).length();
+        // Teleport mid-flight (disconnect, death move) is never a jump.
+        if dh / dt > TELEPORT_SPEED || mv.z / dt > TELEPORT_SPEED {
+            return false;
+        }
+        if dh < JUMP_MIN_GAP || dh > JUMP_MAX_GAP {
+            return false;
+        }
+        // No jump climbs more than a crouch-jump, and both ends plus the
+        // landing must be safe: void/hazard endpoints and remembered damage
+        // spots are not shortcuts.
+        if pos.z - air.pos.z > JUMP_MAX_RISE
+            || geo.hazardous(takeoff)
+            || geo.hazardous(pos)
+            || self.danger_at(takeoff, now) + self.danger_at(pos, now) > 25.0
+        {
+            return false;
+        }
+        let key = (air.node, landing);
+        if self.jump_evidence.len() >= JUMP_EVIDENCE_CAP {
+            self.jump_evidence.clear();
+        }
+        let count = self.jump_evidence.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= JUMP_MIN_EVIDENCE {
+            let flags = FLAG_JUMP | if dh > LONGJUMP_DIST { FLAG_LONGJUMP } else { 0 };
+            self.add_edge(air.node, landing, flags);
+        }
+        true
+    }
+
     /// Record an observation: where slot `slot` (a player or bot index) is,
-    /// whether it stands on ground, at time `now`.
-    pub fn observe(&mut self, slot: i32, pos: Vec3, grounded: bool, now: f32, geo: &impl Geometry) {
-        if !grounded {
-            // Mid-air observations only update the tracker, never the graph.
+    /// whether it stands on ground or a ladder, at time `now`.
+    pub fn observe(
+        &mut self,
+        slot: i32,
+        pos: Vec3,
+        grounded: bool,
+        on_ladder: bool,
+        now: f32,
+        geo: &impl Geometry,
+    ) {
+        if !grounded || on_ladder {
+            // Mid-air (and ladder) observations only update the tracker and
+            // the takeoff record; ladder motion is never a jump arc.
             if let Some(s) = self.slots.get_mut(&slot) {
+                let prev_pos = s.pos;
+                let prev_t = s.time;
                 s.pos = pos;
                 s.time = now;
+                let bad = airborne_warp(pos - prev_pos, now - prev_t);
+                if let Some(a) = s.air.as_mut() {
+                    a.ladder |= on_ladder;
+                    a.bad |= bad;
+                } else if !grounded {
+                    s.air = Some(AirTrace {
+                        node: s.node,
+                        pos: prev_pos,
+                        time: prev_t,
+                        ladder: on_ladder,
+                        bad,
+                    });
+                } else {
+                    // Grounded on a ladder: any pending arc is not a jump.
+                    s.air = None;
+                }
             }
             return;
         }
         let node = self.node_or_create(pos, now);
         let prev = self.slots.get_mut(&slot).map(|s| {
             let p = (s.node, s.pos, s.time);
+            let air = s.air.take();
             s.node = node;
             s.pos = pos;
             s.time = now;
-            p
+            (p, air)
         });
         match prev {
             None => {
@@ -264,12 +392,23 @@ impl Graph {
                         node,
                         pos,
                         time: now,
+                        air: None,
                     },
                 );
             }
-            Some((prev, prev_pos, prev_t)) => {
+            Some(((prev, prev_pos, prev_t), air)) => {
+                // A completed airborne arc learns a jump edge; the straight
+                // hull over the arc's gap is usually blocked, so the normal
+                // transition check must not run (it removes "stale" edges).
                 let dt = now - prev_t;
-                if prev != node && dt > 0.0 && dt < 10.0 {
+                if air
+                    .as_ref()
+                    .is_some_and(|a| a.bad || airborne_warp(pos - prev_pos, dt))
+                {
+                    return;
+                }
+                let jumped = air.is_some_and(|a| self.learn_jump(a, node, pos, false, now, geo));
+                if !jumped && prev != node && dt > 0.0 && dt < 10.0 {
                     // Reject teleports (death -> respawn, spawn jumps) using
                     // the slot's actual consecutive positions: node centers
                     // can sit 24+ units apart from a single small step, which
@@ -535,7 +674,8 @@ impl Graph {
                 (a, b),
                 Edge {
                     cost,
-                    flags: flags & FLAG_LONGJUMP,
+                    // Keep only flags this loader knows: jump + longjump.
+                    flags: flags & (FLAG_LONGJUMP | FLAG_JUMP),
                 },
             );
             let mut adj = g.adj.borrow_mut();
@@ -603,6 +743,11 @@ pub struct Route {
     roam_scratch: ReachScratch,
     /// Smoothed recent movement direction (flat): prefer continuing forward.
     momentum: Vec3,
+    /// Latched each steer call: the route's next segment is a learned jump
+    /// edge and we are within jump-initiation range of its takeoff node.
+    jump_pending: bool,
+    /// Whether the pending jump segment needs a longjump run-up.
+    jump_lj: bool,
 }
 
 impl Route {
@@ -812,6 +957,21 @@ impl Route {
         self.steer_with_experience(graph, pos, goal, longjump, now, geo, &xp)
     }
 
+    /// True when the current route's next segment is a learned jump edge and
+    /// the bot is within jump-initiation range of its takeoff node. Consumer
+    /// contract (brain): issue the jump only while grounded and aligned with
+    /// the takeoff -> landing direction; when [`Route::jump_is_longjump`] is
+    /// true the segment needs longjump run-up speed, otherwise a plain jump
+    /// suffices. Cleared on every steer call, so it is never stale.
+    pub fn jump_request(&self) -> bool {
+        self.jump_pending
+    }
+
+    /// Whether the pending jump segment requires a longjump (run-up speed).
+    pub fn jump_is_longjump(&self) -> bool {
+        self.jump_lj
+    }
+
     /// Like `steer`, but routes with the bot's persistent personal experience:
     /// individually dangerous spots amplify edge cost and safe detours win
     /// over personally hazardous shortcuts.
@@ -831,6 +991,9 @@ impl Route {
             self.anchor = pos;
             self.anchor_since = now;
         }
+        // Jump request latch: recomputed every call, never stale, even when
+        // this call returns early into exploration.
+        self.jump_pending = false;
         // Personal recent-region memory: sample ~1 Hz over a ~30 s window.
         if !self.has_sample || now - self.last_sample >= RECENT_SAMPLE_DT {
             self.recent[self.recent_next] = (pos, now);
@@ -1027,6 +1190,29 @@ impl Route {
                 self.idx += 1;
             } else {
                 break;
+            }
+        }
+        // After the advance pass the segment being crossed is
+        // path[idx-1] -> path[idx]: request its jump while we sit at (or
+        // have just left) the takeoff node. This holds across the lining-up
+        // frames on the takeoff and across the arc itself, and drops as soon
+        // as the bot ends up far from the takeoff (wrong spot, landed past).
+        self.jump_pending = false;
+        let seg = match self.idx {
+            0 if self.path.len() >= 2 => Some((self.path[0], self.path[1])),
+            i if i >= 1 && i < self.path.len() => Some((self.path[i - 1], self.path[i])),
+            _ => None,
+        };
+        if let Some((takeoff, landing)) = seg {
+            if graph.nodes[takeoff as usize].pos.distance_squared(pos)
+                <= JUMP_REQUEST_DIST * JUMP_REQUEST_DIST
+            {
+                if let Some(e) = graph.edges.borrow().get(&(takeoff, landing)) {
+                    if e.flags & FLAG_JUMP != 0 {
+                        self.jump_pending = true;
+                        self.jump_lj = e.flags & FLAG_LONGJUMP != 0;
+                    }
+                }
             }
         }
         if self.idx >= self.path.len() {
@@ -1292,7 +1478,7 @@ mod tests {
 
     fn walk(g: &mut Graph, slot: i32, t0: f32, points: &[Vec3], geo: &impl Geometry) {
         for (i, p) in points.iter().enumerate() {
-            g.observe(slot, *p, true, t0 + i as f32, geo);
+            g.observe(slot, *p, true, false, t0 + i as f32, geo);
         }
     }
 
@@ -1665,6 +1851,262 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A ledge of height `h` across x = `x`: straight grounded hulls that
+    /// cross it below the top are blocked; everything else is open. Jump
+    /// arcs over the top are therefore invisible to the straight-hull check.
+    struct Ledge {
+        x: f32,
+        top: f32,
+    }
+    impl Geometry for Ledge {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            if (from.x < self.x) != (to.x < self.x) {
+                let t = (self.x - from.x) / (to.x - from.x);
+                let z = from.z + (to.z - from.z) * t;
+                if z < self.top {
+                    return Trace {
+                        fraction: t,
+                        end: from + (to - from) * t,
+                        normal: Vec3::X,
+                        start_solid: false,
+                        all_solid: false,
+                        hit: 1,
+                    };
+                }
+            }
+            Flat.hull(from, to, false)
+        }
+        fn hazardous(&self, point: Vec3) -> bool {
+            Flat.hazardous(point)
+        }
+    }
+
+    /// One grounded -> airborne -> grounded traversal of an arc over the
+    /// ledge from `a` to `b`, starting grounded at `a` at time `t0`.
+    fn jump_over(g: &mut Graph, slot: i32, a: Vec3, b: Vec3, t0: f32, geo: &Ledge) {
+        let mid = (a + b) * 0.5 + Vec3::new(0.0, 0.0, 40.0);
+        g.observe(slot, a, true, false, t0, geo);
+        g.observe(slot, mid, false, false, t0 + 0.3, geo);
+        g.observe(slot, b, true, false, t0 + 0.6, geo);
+    }
+
+    #[test]
+    fn observed_jump_arc_learns_edge_after_evidence() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        // Straight hull is blocked: no walking edge from the arc's landing.
+        jump_over(&mut g, 1, a, b, 0.0, &geo);
+        assert!(
+            g.edges.borrow().is_empty(),
+            "single traversal is not trusted"
+        );
+        // Second observed traversal of the same arc: jump edge learned,
+        // ordinary jump (no longjump flag, gap 150 < 170).
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        let flags = g.edges.borrow()[&(0, 1)].flags;
+        assert_eq!(flags & FLAG_JUMP, FLAG_JUMP);
+        assert_eq!(flags & FLAG_LONGJUMP, 0);
+        // Ordinary jumps are usable without the longjump capability.
+        assert!(g.astar(0, 1, false, 3.0).is_some());
+    }
+
+    #[test]
+    fn long_jump_arc_flagged_and_gated() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(280.0, 0.0, 32.0);
+        let mut g = Graph::default();
+        jump_over(&mut g, 1, a, b, 0.0, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        let flags = g.edges.borrow()[&(0, 1)].flags;
+        assert_eq!(flags & FLAG_JUMP, FLAG_JUMP);
+        assert_eq!(flags & FLAG_LONGJUMP, FLAG_LONGJUMP);
+        // Wide arc impossible beyond the LJ ceiling is never learned.
+        let mut g2 = Graph::default();
+        jump_over(
+            &mut g2,
+            1,
+            Vec3::ZERO,
+            Vec3::new(400.0, 0.0, 0.0),
+            0.0,
+            &Ledge {
+                x: 100.0,
+                top: 64.0,
+            },
+        );
+        jump_over(
+            &mut g2,
+            2,
+            Vec3::ZERO,
+            Vec3::new(400.0, 0.0, 0.0),
+            2.0,
+            &Ledge {
+                x: 100.0,
+                top: 64.0,
+            },
+        );
+        assert!(g2.edges.borrow().is_empty());
+        // And the route gates: with longjump capability the LJ segment is
+        // routed and requested; without it, it never appears.
+        let mut r_lj = Route::default();
+        r_lj.steer(&g, a, Some(b), true, 10.0, &geo);
+        assert!(r_lj.jump_request(), "LJ-capable route requests the jump");
+        assert!(r_lj.jump_is_longjump());
+        let mut r_no = Route::default();
+        r_no.steer(&g, a, Some(b), false, 10.0, &geo);
+        assert!(!r_no.jump_request(), "no LJ capability, no LJ request");
+    }
+
+    #[test]
+    fn route_requests_jump_at_takeoff() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        jump_over(&mut g, 1, a, b, 0.0, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        let mut r = Route::default();
+        // Tick 1: route onto the takeoff. Tick 2: still standing on the
+        // takeoff (half-turned, lining up): the request must hold.
+        r.steer(&g, a, Some(b), false, 10.0, &geo);
+        assert!(r.jump_request(), "at the takeoff of a jump segment");
+        assert!(!r.jump_is_longjump(), "ordinary jump, not LJ");
+        r.steer(&g, a, Some(b), false, 10.2, &geo);
+        assert!(r.jump_request(), "second tick on the takeoff still holds");
+        assert_eq!(r.path.len(), 2, "route kept while lining up");
+        // Moving far from the takeoff drops the request.
+        r.steer(&g, Vec3::new(0.0, 500.0, 0.0), Some(b), false, 10.4, &geo);
+        assert!(!r.jump_request(), "moved far from the takeoff");
+    }
+
+    #[test]
+    fn direct_goal_shortcut_does_not_bypass_blocked_arc() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        jump_over(&mut g, 1, a, b, 0.0, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        let mut r = Route::default();
+        // Goal within DIRECT_GOAL_DIST, but the straight hull hits the
+        // ledge: the shortcut must not clear the route or lose the request.
+        let w = r.steer(&g, a, Some(b), false, 10.0, &geo);
+        assert!(w.is_finite());
+        assert_eq!(r.path.len(), 2, "route through the jump segment kept");
+        assert!(r.jump_request(), "jump requested despite nearby goal");
+    }
+
+    #[test]
+    fn airborne_teleport_is_never_a_jump_edge() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        // Mid-flight the slot teleports: far beyond TELEPORT_SPEED.
+        g.observe(1, a, true, false, 0.0, &geo);
+        g.observe(1, Vec3::new(2000.0, 0.0, 500.0), false, false, 0.1, &geo);
+        g.observe(1, b, true, false, 0.6, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        assert!(g.edges.borrow().is_empty(), "teleport arc rejected");
+    }
+
+    #[test]
+    fn ladder_flight_is_never_a_jump_edge() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        // Same arc shape, but the airborne motion is on a ladder.
+        g.observe(1, a, true, false, 0.0, &geo);
+        g.observe(
+            1,
+            (a + b) * 0.5 + Vec3::new(0.0, 0.0, 40.0),
+            false,
+            true,
+            0.3,
+            &geo,
+        );
+        g.observe(1, b, true, false, 0.6, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        assert!(g.edges.borrow().is_empty(), "ladder climb is not a jump");
+    }
+
+    #[test]
+    fn dangerous_landing_is_never_a_jump_edge() {
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(150.0, 0.0, 48.0);
+        let mut g = Graph::default();
+        g.danger(b, 100.0, 0.0);
+        jump_over(&mut g, 1, a, b, 1.0, &geo);
+        jump_over(&mut g, 2, a, b, 3.0, &geo);
+        assert!(g.edges.borrow().is_empty(), "hurt landing spot rejected");
+    }
+
+    #[test]
+    fn jump_flags_survive_save_load() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("pvg_jump_{}.nav", std::process::id()));
+        let geo = Ledge {
+            x: 100.0,
+            top: 64.0,
+        };
+        let a = Vec3::ZERO;
+        let b = Vec3::new(280.0, 0.0, 32.0);
+        let mut g = Graph::default();
+        jump_over(&mut g, 1, a, b, 0.0, &geo);
+        jump_over(&mut g, 2, a, b, 2.0, &geo);
+        g.save(&path).unwrap();
+        let g2 = Graph::load(&path).unwrap();
+        assert_eq!(
+            g2.edges.borrow()[&(0, 1)].flags,
+            FLAG_JUMP | FLAG_LONGJUMP,
+            "jump + LJ flags persist"
+        );
+        assert!(g2.astar(0, 1, true, 0.0).is_some(), "routable after load");
+        let _ = std::fs::remove_file(&path);
+
+        // Backwards compatibility: a legacy file with plain flags loads as
+        // before, unknown flag bits are dropped, known ones survive.
+        std::fs::write(
+            &path,
+            "PVG1\nN 0 0.0 0.0 0.0 1 0.0\nN 1 100.0 0.0 0.0 1 0.0\n\
+             E 0 1 100.0 0\nE 1 0 100.0 3\nE 0 1 100.0 4\n",
+        )
+        .unwrap();
+        let g3 = Graph::load(&path).unwrap();
+        let e = g3.edges.borrow();
+        assert_eq!(e[&(0, 1)].flags, 0, "plain legacy edge unchanged");
+        assert_eq!(e[&(1, 0)].flags, FLAG_LONGJUMP | FLAG_JUMP, "3 = LJ+JUMP");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn teleports_create_no_edges() {
         let mut g = Graph::default();
@@ -1944,7 +2386,14 @@ mod tests {
         // never read as teleport speed even across node centers.
         let mut now = 0.0;
         for i in 0..100 {
-            g.observe(1, Vec3::new(2.7 * i as f32, 0.0, 0.0), true, now, &Flat);
+            g.observe(
+                1,
+                Vec3::new(2.7 * i as f32, 0.0, 0.0),
+                true,
+                false,
+                now,
+                &Flat,
+            );
             now += 0.01;
         }
         assert!(g.edge_count() > 0, "continuous walking forms edges");
@@ -1958,8 +2407,8 @@ mod tests {
 
         // Death -> respawn jump: far beyond TELEPORT_SPEED, never an edge.
         let mut g2 = Graph::default();
-        g2.observe(1, Vec3::ZERO, true, 0.0, &Flat);
-        g2.observe(1, Vec3::new(1200.0, 0.0, 0.0), true, 0.01, &Flat);
+        g2.observe(1, Vec3::ZERO, true, false, 0.0, &Flat);
+        g2.observe(1, Vec3::new(1200.0, 0.0, 0.0), true, false, 0.01, &Flat);
         assert!(g2.edges.borrow().is_empty(), "teleport rejected");
     }
 

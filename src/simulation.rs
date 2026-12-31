@@ -163,8 +163,25 @@ fn aims_only_while_enemy_is_visible() {
         a = run(&mut brain, &mut bot, &[foe], &[], &mut now, 1);
         fired |= a.buttons & crate::combat::IN_ATTACK != 0;
     }
-    // Engaged: aim converged on the enemy straight ahead (+x => yaw ~0).
-    assert!(a.angles.y.abs() < 5.0, "yaw {}", a.angles.y);
+    // Engaged: aim converged on the enemy. The bot moves while fighting, so
+    // the bearing must be measured against the enemy's current position.
+    let mut bearing = (foe.pos.y - bot.pos.y)
+        .atan2(foe.pos.x - bot.pos.x)
+        .to_degrees()
+        - a.angles.y;
+    bearing %= 360.0;
+    if bearing > 180.0 {
+        bearing -= 360.0;
+    }
+    if bearing < -180.0 {
+        bearing += 360.0;
+    }
+    assert!(
+        bearing.abs() < 5.0,
+        "yaw {} vs bearing {}",
+        a.angles.y,
+        bearing
+    );
     assert!(fired, "fires a converged 9mm shot");
 
     // Same enemy now behind the wall: no vision frames any more.
@@ -174,10 +191,10 @@ fn aims_only_while_enemy_is_visible() {
     // engagement on the stale snapshot is unavoidable. After the next
     // perception tick, silence forever.
     let warm = 8; // > PERCEPTION_DT / STEP
-    let mut moved = run(&mut brain, &mut bot, &[hidden], &[], &mut now, warm);
+    run(&mut brain, &mut bot, &[hidden], &[], &mut now, warm);
     for _ in warm..200 {
         // 3s, past combat memory
-        moved = run(&mut brain, &mut bot, &[hidden], &[], &mut now, 1);
+        let moved = run(&mut brain, &mut bot, &[hidden], &[], &mut now, 1);
         assert_eq!(
             moved.buttons & crate::combat::IN_ATTACK,
             0,
@@ -185,13 +202,19 @@ fn aims_only_while_enemy_is_visible() {
         );
     }
 
-    // Aim holds steady afterwards instead of tracking the hidden enemy.
+    // The view may swing while blind (the navigator scans toward the last
+    // contact), but it must never track the hidden enemy's true position.
     let later = run(&mut brain, &mut bot, &[hidden], &[], &mut now, 60);
+    let mut true_bearing = (hidden.pos.y - bot.pos.y)
+        .atan2(hidden.pos.x - bot.pos.x)
+        .to_degrees()
+        - later.angles.y;
+    true_bearing = (true_bearing % 360.0 + 360.0) % 360.0;
     assert!(
-        (later.angles.y - moved.angles.y).abs() < 10.0,
-        "aim drifted {} -> {} while blind",
-        moved.angles.y,
-        later.angles.y
+        true_bearing.min(360.0 - true_bearing) > 45.0,
+        "yaw {} tracks hidden enemy at bearing offset {}",
+        later.angles.y,
+        true_bearing
     );
 }
 
@@ -886,6 +909,169 @@ fn vanished_enemy_ends_pursuit_and_bot_walks_forward() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Perceptual latency (server RTT), tactical corner view, reset invariants.
+// ---------------------------------------------------------------------------
+
+fn fight_brain(latency_ms: f32) -> Brain {
+    let mut b = Brain::default();
+    b.latency_ms = latency_ms;
+    b
+}
+
+/// Tick both brains on a shared clock without a moving body.
+fn duel(
+    fast: &mut Brain,
+    slow: &mut Brain,
+    fast_bot: &Player,
+    slow_bot: &Player,
+    players: &[Player],
+    items: &[Item],
+    now: &mut f32,
+    frames: usize,
+) -> Action {
+    let mut last = Action::default();
+    let geo = Geo { wall: true };
+    for _ in 0..frames {
+        fast.tick(
+            fast_bot,
+            players,
+            items,
+            &profile(),
+            &mut Graph::default(),
+            *now,
+            STEP,
+            &geo,
+        );
+        last = slow.tick(
+            slow_bot,
+            players,
+            items,
+            &profile(),
+            &mut Graph::default(),
+            *now,
+            STEP,
+            &geo,
+        );
+        *now += STEP;
+    }
+    last
+}
+
+#[test]
+fn latency_delays_enemy_reaction() {
+    let mut fast = fight_brain(0.0);
+    let mut slow = fight_brain(300.0);
+    let fb = me(0, Vec3::new(200.0, 0.0, 0.0));
+    let e = [enemy(1, Vec3::new(700.0, 0.0, 0.0))];
+    let mut now = 10.0;
+    duel(&mut fast, &mut slow, &fb, &fb, &e, &[], &mut now, 14);
+    assert_eq!(fast.intent(), "fight", "0 ms reacts immediately");
+    assert_ne!(slow.intent(), "fight", "300 ms must not react at 210 ms");
+    duel(&mut fast, &mut slow, &fb, &fb, &e, &[], &mut now, 30);
+    assert_eq!(slow.intent(), "fight", "300 ms reacts by 660 ms");
+}
+
+#[test]
+fn latency_delays_sound_response() {
+    let mut fast = fight_brain(0.0);
+    let mut slow = fight_brain(300.0);
+    let fb = me(0, Vec3::new(200.0, 0.0, 0.0));
+    fast.hear(Vec3::new(900.0, 0.0, 0.0), 10.0);
+    slow.hear(Vec3::new(900.0, 0.0, 0.0), 10.0);
+    let mut now = 10.0;
+    duel(&mut fast, &mut slow, &fb, &fb, &[], &[], &mut now, 8);
+    assert_eq!(fast.intent(), "hunt", "0 ms investigates at once");
+    assert_ne!(slow.intent(), "hunt", "300 ms must not react at 120 ms");
+    duel(&mut fast, &mut slow, &fb, &fb, &[], &[], &mut now, 30);
+    assert_eq!(slow.intent(), "hunt", "300 ms investigates by 570 ms");
+}
+
+#[test]
+fn delayed_sight_clears_behind_wall_and_stops_firing() {
+    let mut fast = fight_brain(0.0);
+    let mut slow = fight_brain(300.0);
+    let fb = me(0, Vec3::new(200.0, 0.0, 0.0));
+    let mut e = [enemy(1, Vec3::new(400.0, 0.0, 0.0))];
+    let mut now = 10.0;
+    duel(&mut fast, &mut slow, &fb, &fb, &e, &[], &mut now, 40);
+    assert_eq!(slow.intent(), "fight");
+    // Enemy slips behind the wall (x=0): the bot must never shoot at a
+    // position it cannot see *now*, delayed snapshot or not.
+    e[0].pos = Vec3::new(-100.0, 0.0, 0.0);
+    e[0].eye = e[0].pos + Vec3::Z * 32.0;
+    duel(&mut fast, &mut slow, &fb, &fb, &e, &[], &mut now, 10);
+    assert_ne!(
+        fast.intent(),
+        "fight",
+        "0 ms drops the hidden enemy at once"
+    );
+    assert_eq!(
+        slow.intent(),
+        "fight",
+        "300 ms still trusts its stale sight"
+    );
+    let last = duel(&mut fast, &mut slow, &fb, &fb, &e, &[], &mut now, 40);
+    assert_ne!(slow.intent(), "fight", "stale sight expires");
+    assert_eq!(
+        last.buttons & FIRE_BITS,
+        0,
+        "no shots once the LOS check fails"
+    );
+}
+
+#[test]
+fn corner_offset_peeks_toward_clearance() {
+    let brain = Brain::default();
+    let bot = me(0, Vec3::new(100.0, 0.0, 0.0));
+    let geo = Geo { wall: true };
+    // Wall (x=0) ahead on the way to -x: peek around it.
+    let off = brain.corner_offset(&bot, Vec3::new(-900.0, 0.0, 0.0), &geo, 10.0);
+    assert!(off.abs() > 15.0, "no peek toward the corner: {off}");
+    // Open ground: view stays on the path.
+    let off = brain.corner_offset(&bot, Vec3::new(900.0, 0.0, 0.0), &geo, 10.0);
+    assert_eq!(off, 0.0);
+}
+
+#[test]
+fn corner_recompose_keeps_wish_on_path() {
+    // The view yaw rotates by `off` but the emitted wish move must stay the
+    // vector movement planned along the path heading.
+    let (yaw, off, f, s) = (30.0_f32, 25.0_f32, 200.0_f32, -80.0_f32);
+    let (f2, s2) = recompose(yaw, off, f, s);
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let wish = Vec3::new(cy, sy, 0.0) * f + Vec3::new(sy, -cy, 0.0) * s;
+    let (s2c, c2c) = (yaw + off).to_radians().sin_cos();
+    let out = Vec3::new(c2c, s2c, 0.0) * f2 + Vec3::new(s2c, -c2c, 0.0) * s2;
+    assert!((wish - out).length() < 1e-3, "wish rotated off the path");
+    assert!((f2 - (f * off.to_radians().cos() - s * off.to_radians().sin())).abs() < 1e-3);
+    assert!((s2 - (f * off.to_radians().sin() + s * off.to_radians().cos())).abs() < 1e-3);
+}
+
+#[test]
+fn reset_life_keeps_latency_and_tactics() {
+    let mut brain = fight_brain(300.0);
+    brain.hear(Vec3::new(50.0, 0.0, 0.0), 10.0);
+    let mut dead = me(0, Vec3::ZERO);
+    dead.alive = false;
+    brain.tick(
+        &dead,
+        &[],
+        &[],
+        &profile(),
+        &mut Graph::default(),
+        10.0,
+        STEP,
+        &Geo { wall: true },
+    );
+    // Server-set latency and the learned Tactics object survive the death;
+    // transient buffers do not.
+    assert_eq!(brain.latency_ms, 300.0);
+    assert!(brain.sound_buf.is_empty());
+    assert!(brain.sight_buf.is_empty());
+    assert_eq!(brain.tactical_tag, None);
+}
+
 #[test]
 #[ignore = "perf"]
 fn bench_duel_2000_ticks() {
@@ -1109,7 +1295,7 @@ fn patrols_beyond_local_region_but_grabs_nearby_urgent_health() {
     // match ~270 u/s; the test clock starts after the walk ends.
     fn walk(graph: &mut Graph, pts: &[Vec3], t: &mut f32, geo: &Geo) {
         for &p in pts {
-            graph.observe(0, p, true, *t, geo);
+            graph.observe(0, p, true, false, *t, geo);
             *t += 100.0 / 270.0;
         }
     }

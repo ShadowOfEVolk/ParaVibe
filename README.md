@@ -45,11 +45,14 @@ To roll back, stop HLDS, restore the previous plugin list and restart. ParaVibe 
 
 | Humans playing | Owned bots |
 | :-- | :-- |
-| 0 | None |
+| 0, no human spectators | None |
+| 0, at least one human spectator | Bots play each other, up to three by default |
 | 1 | Join one at a time, up to three by default |
 | 2 or more | Leave the match |
 
-Spectators, HLTV and other plugins' fake clients occupy slots but do not count as players. A player waiting to respawn still counts. One free slot is reserved by default: a four-slot server with a single player can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
+Spectators occupy slots but don't count as opponents. HLTV and other plugins' fake clients cannot start a match on their own. A player waiting to respawn still counts as playing. One free slot is reserved by default: a four-slot server with a single player can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
+
+Every ten seconds ParaVibe samples the mean ping of real clients, including spectators. Each bot's reaction delay follows that average with a small individual offset and jitter, independent of its character. Without measurements the baseline is 50 ms. This delays perception, not movement ticks, and does not change the scoreboard.
 
 Tune the count, reserved slots, seed and chat switch in [`paravibe.toml`](config/paravibe.toml). Profile values are on a **1–10** scale in [`characters.cfg`](config/characters.cfg).
 
@@ -87,6 +90,9 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 | [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. On patrol, each bot prefers reachable areas it hasn't visited recently. Nearby supplies and threats can still draw it back. |
 | [Resource control](src/supplies.rs) | Weigh stock weapons, compatible ammunition, health, armor and Long Jump against what the bot already carries. An observed pickup starts an estimated return timer, not a guarantee that the item will be there. |
 | [Personal experience](src/experience.rs) | Remember firing positions that produced kills, sight lines onto busy routes and places where the bot took damage. A quiet lookout loses value, so the bot moves on. |
+| [Opponents](src/rivals.rs) | Repeated sightings reveal preferred weapons, engagement distances, jumps, regular camping spots and escape routes. A prediction is not a live target behind cover. |
+| [Map events](src/mechanics.rs) | Bots try nearby controls and learn from visible door movement, audible cues, deaths and survival. No map name or preset shelter coordinates are required. |
+| [Tactics](src/tactics.rs) | Pursue after a hit, flank a camper, break sight to reload or lure a pursuer into an ambush. |
 | [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
 | [Combat](src/combat.rs) | Reaction time, bounded turning speed, range and ammo affect firing and weapon selection. Projectile aim accounts for travel time. |
 | [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. The game DLL decides whether a shot actually penetrates. |
@@ -96,6 +102,12 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 The route graph answers *how to get there*. Each character separately learns *where it pays to go* on each map. A busy approach to the Tau Cannon can be worth watching even if the bot already has one. A kill rewards the shooter's position, not the victim's. A bot can keep its distance from a dangerous corridor without every other character inheriting that preference.
 
 These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit. A bot holding a position scans for movement and leaves if the area stays empty. The server needs write access to save what the bots learn between sessions.
+
+### What survives a restart
+
+`nav/` holds shared routes, including observed jumps. Each character keeps its own map experience in `exp/`: `.exp` files cover positions and supplies; `.tac` files cover opponents and environmental events. Keep both directories when upgrading. Opponent patterns are keyed by a hash of the player name, not a verified account. A name change can start a new history.
+
+An alarm is not a universal instruction to run. The bots need repeated evidence of danger and a place where they survived. On an unfamiliar map they may miss a warning or try an unhelpful switch. They never receive a list of objectives from the map designer.
 
 ## Server console
 

@@ -72,7 +72,26 @@ pub struct Perception {
 impl Perception {
     /// Look for an enemy. Returns the best *currently visible* enemy and
     /// updates memory. Sensory profile widens the field of view.
+    #[cfg(test)]
     pub fn see(
+        &mut self,
+        me: &Player,
+        players: &[Player],
+        profile: &Profile,
+        now: f32,
+        geo: &impl Geometry,
+    ) -> Option<Player> {
+        let best = self.scan(me, players, profile, now, geo);
+        if let Some(e) = &best {
+            self.commit(e, now);
+        }
+        best
+    }
+
+    /// Pure sight check: best *currently visible* enemy, memory untouched.
+    /// The caller commits sightings via `commit` once they are actually
+    /// delivered (perceptual latency), so search() never sees the future.
+    pub fn scan(
         &mut self,
         me: &Player,
         players: &[Player],
@@ -114,18 +133,22 @@ impl Perception {
             if better {
                 best = Some((score, *p));
             }
-            self.enemies.insert(
-                p.slot,
-                EnemyMem {
-                    pos: p.pos,
-                    last_seen: now,
-                },
-            );
-            self.hotspots.entry(cell(p.pos)).or_default().count += 1;
         }
         // Drop stale memories.
         self.enemies.retain(|_, m| now - m.last_seen <= MEMORY_TIME);
         best.map(|(_, p)| p)
+    }
+
+    /// Commit a sighted enemy to memory (search hotspots, last-seen).
+    pub fn commit(&mut self, e: &Player, now: f32) {
+        self.enemies.insert(
+            e.slot,
+            EnemyMem {
+                pos: e.pos,
+                last_seen: now,
+            },
+        );
+        self.hotspots.entry(cell(e.pos)).or_default().count += 1;
     }
 
     /// Record a sound source position (footsteps, gunfire, etc.).

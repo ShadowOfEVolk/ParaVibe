@@ -13,6 +13,7 @@ use crate::engine;
 use crate::experience::Experience;
 use crate::movement::IN_JUMP;
 use crate::navigation::Graph;
+use crate::tactics::Tactics;
 use crate::world::{Action, Item, Player, Profile};
 use glam::Vec3;
 use std::cell::RefCell;
@@ -30,12 +31,20 @@ const DEBUG_INTERVAL: f32 = 1.0;
 const HEAR_RADIUS: f32 = 768.0;
 /// Frame-time spikes (loading hitches) skip the brain tick entirely.
 const MAX_DT: f32 = 0.5;
-/// Bots join when exactly this many humans are online.
-const HUMANS_FOR_BOTS: usize = 1;
+/// Bots join while at least this many real clients (watchers included).
+const REAL_MIN: usize = 1;
+/// Bots stay only while at most this many clients are actually playing.
+const PLAYING_MAX: usize = 1;
 /// HLDM `IN_ATTACK` button bit.
 const IN_ATTACK: u16 = 1 << 0;
 /// Seconds between experience dirty checkpoints (never per tick).
 const EXP_SAVE_INTERVAL: f32 = 30.0;
+/// Seconds between real-client ping scans for latency emulation.
+const PING_SCAN_INTERVAL: f32 = 10.0;
+/// Latency fallback when no real client reports a ping.
+const PING_FALLBACK: f32 = 50.0;
+/// How fast the emulated latency chases its per-frame target.
+const PING_SMOOTH: f32 = 3.0;
 
 /// Jump command = rising edge of the jump button while grounded.
 fn jump_rising(grounded: bool, prev: u16, next: u16) -> bool {
@@ -67,6 +76,11 @@ struct Bot {
     exp_dirty: bool,
     /// Experience length at the last save; a changed length marks dirty too.
     exp_saved_len: usize,
+    /// `false` after a failed tactics read: the file is never written
+    /// until a successful load proves we are not clobbering good data.
+    tac_ok: bool,
+    /// Tactics changed (death/cue/observe) since the last checkpoint save.
+    tac_dirty: bool,
 }
 
 impl Bot {
@@ -85,6 +99,11 @@ enum Pop {
 
 /// Events that arrived while the state was borrowed (reentrant callbacks).
 enum Ev {
+    Cue {
+        key: u64,
+        pos: Vec3,
+        volume: f32,
+    },
     Command {
         name: String,
     },
@@ -121,6 +140,10 @@ struct Server {
     graph: Graph,
     bots: Vec<Bot>,
     map: String,
+    /// Average real-client ping (bots and proxies excluded), rescanned every
+    /// `PING_SCAN_INTERVAL`; fallback while nobody reports one.
+    avg_ping: f32,
+    next_ping_scan: f32,
     /// SplitMix64 state seeded from the config seed.
     rng: u64,
     /// Cached `engine::items()` scan (whole-map scan + allocation), at most
@@ -143,12 +166,48 @@ impl Server {
 
     /// Humans exclude fake clients, FL_PROXY spectators and ordinary
     /// spectators (`Player::spectator`; HLDM observers). They still occupy
-    /// slots, which `bot_capacity` counts.
+    /// slots, which `bot_capacity` counts. A dead human awaiting respawn
+    /// still counts as playing.
     fn humans(players: &[Player]) -> usize {
         players
             .iter()
             .filter(|p| !p.fake && !p.proxy && !p.spectator)
             .count()
+    }
+
+    /// Real clients: everything the engine connected that is not a fake
+    /// client or a proxy — playing humans and watchers alike. Watchers-only
+    /// sessions still run bots, so their duels persist like solo sessions.
+    fn real(players: &[Player]) -> usize {
+        players.iter().filter(|p| !p.fake && !p.proxy).count()
+    }
+
+    /// Real-client average ping, bots and proxies excluded, non-positive
+    /// samples (clients that have not reported yet) filtered out. Individual
+    /// bot latency derives from this in `latency_target`.
+    fn ping_average(samples: impl IntoIterator<Item = i32>) -> f32 {
+        let (sum, n) = samples
+            .into_iter()
+            .filter(|&ms| ms > 0)
+            .fold((0i64, 0usize), |(s, n), ms| (s + i64::from(ms), n + 1));
+        if n == 0 {
+            PING_FALLBACK
+        } else {
+            sum as f32 / n as f32
+        }
+    }
+
+    fn scan_ping(&mut self, now: f32, players: &[Player]) {
+        if now < self.next_ping_scan {
+            return;
+        }
+        self.next_ping_scan = now + PING_SCAN_INTERVAL;
+        self.avg_ping = Self::ping_average(
+            players
+                .iter()
+                .filter(|p| !p.fake && !p.proxy)
+                .filter_map(|p| engine::ping_ms(p.slot)),
+        );
     }
 
     /// Total bots still allowed: `max_clients` minus the reserve minus every
@@ -169,11 +228,13 @@ impl Server {
         self.bots.iter().any(|b| b.slot == slot)
     }
 
-    /// Pure population rule: bots exist only while exactly one human is
-    /// online, never exceeding the smaller of the target and the capacity.
-    fn population_decision(&self, humans: usize, players: &[Player]) -> Pop {
+    /// Pure population rule: bots exist while at least one real client
+    /// (watchers included) is online and at most one is actually playing,
+    /// never exceeding the smaller of the target and the capacity.
+    fn population_decision(&self, players: &[Player]) -> Pop {
         Pop::decide(
-            humans,
+            Self::real(&players),
+            Self::humans(&players),
             self.bots.len(),
             self.config.bot_count,
             self.bot_capacity(players, engine::max_clients().max(0) as usize),
@@ -250,8 +311,11 @@ impl Server {
             exp_ok: false,
             exp_dirty: false,
             exp_saved_len: 0,
+            tac_ok: false,
+            tac_dirty: false,
         });
         self.load_bot_experience(slot);
+        self.load_bot_tactics(slot);
         let name = engine::name(slot);
         self.log(&format!("bot added: {name} (slot {slot})"));
         if self.chat_enabled() {
@@ -303,12 +367,13 @@ impl Server {
         }
     }
 
-    /// Grow toward the target at one bot per second while exactly one human
-    /// is online; kick owned bots immediately when humans are gone/too many,
-    /// and trim exactly the excess when capacity shrank under our feet (a
+    /// Grow toward the target at one bot per second while a real client is
+    /// online and at most one of them is playing; kick owned bots immediately
+    /// when no real client is left or a second player joins, and trim
+    /// exactly the excess when capacity shrank under our feet (a
     /// foreign fake squeezing into the reserve).
     fn manage_population(&mut self, now: f32, players: &[Player]) {
-        if Self::humans(players) != HUMANS_FOR_BOTS {
+        if Self::real(players) < REAL_MIN || Self::humans(players) > PLAYING_MAX {
             if !self.bots.is_empty() {
                 self.log("population changed: kicking bots");
                 self.clear_bots();
@@ -347,7 +412,7 @@ impl Server {
 
     /// Per-profile, per-map experience file next to the nav graphs.
     fn exp_file(&self, profile: &str, map: &str) -> PathBuf {
-        exp_path(&self.config_dir, profile, map)
+        exp_path(&self.config_dir, profile, map, "exp")
     }
 
     /// Read one bot's experience from disk into its brain. A missing file is
@@ -385,10 +450,68 @@ impl Server {
         }
     }
 
+    /// Per-profile/per-map tactics file: a `.tac` sibling of the `.exp` file.
+    fn tac_file(&self, profile: &str, map: &str) -> PathBuf {
+        exp_path(&self.config_dir, profile, map, "tac")
+    }
+
+    /// Read one bot's tactics from disk into its brain. Same protection as
+    /// experience: a missing file is a fresh start; an unreadable one keeps
+    /// the default and marks the bot read-only.
+    fn load_bot_tactics(&mut self, slot: i32) {
+        let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        let profile = self.config.profiles[self.bots[i].profile].name.clone();
+        let path = self.tac_file(&profile, &self.map);
+        match Tactics::load(&path) {
+            Ok(t) => {
+                let b = &mut self.bots[i];
+                b.brain.tactics = t;
+                b.tac_ok = true;
+                b.tac_dirty = false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let b = &mut self.bots[i];
+                b.tac_ok = true;
+                b.tac_dirty = false;
+            }
+            Err(e) => {
+                self.bots[i].tac_ok = false;
+                self.log(&format!(
+                    "tactics load failed ({}): {e}; keeping defaults",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Persist one bot's tactics next to its experience, on the same force/
+    /// checkpoint rhythm. Bots whose file failed to load are never written;
+    /// `Tactics::save` handles atomicity.
+    fn save_bot_tactics(&mut self, slot: i32, force: bool) {
+        let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        if !self.bots[i].tac_ok || (!force && !self.bots[i].tac_dirty) {
+            return;
+        }
+        let b = &self.bots[i];
+        let path = self.tac_file(&self.config.profiles[b.profile].name, &self.map);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match b.brain.tactics.save(&path) {
+            Ok(()) => self.bots[i].tac_dirty = false,
+            Err(e) => self.log(&format!("tactics save failed ({}): {e}", path.display())),
+        }
+    }
+
     /// Persist one bot's experience when it changed (or always, when the bot
     /// is about to be removed). Bots whose file failed to load are never
     /// written.
     fn save_bot_experience(&mut self, slot: i32, force: bool) {
+        self.save_bot_tactics(slot, force);
         let Some(i) = self.bots.iter().position(|b| b.slot == slot) else {
             return;
         };
@@ -399,7 +522,8 @@ impl Server {
         let len = b.brain.experience().len();
         // Checkpoint never writes an empty experience: there is no previous
         // data to update, and an empty file would just overwrite nothing
-        // with nothing every 30 s.
+        // with nothing every 30 s. Tactics checkpointing is independent of
+        // the experience length: tactics learn without experience entries.
         if !force && (len == 0 || (len == b.exp_saved_len && !b.exp_dirty)) {
             return;
         }
@@ -494,6 +618,12 @@ impl Server {
 
     fn on_death(&mut self, killer: i32, victim: i32, weapon: &str, now: f32) {
         let suicide = killer == victim;
+        // Every brain's tactics hears the death BEFORE the victim's per-life
+        // reset runs (bot-on-bot duels, watcher-only sessions included).
+        for b in &mut self.bots {
+            b.brain.tactics.death(victim, killer, now);
+            b.tac_dirty = true;
+        }
         let victim_is_bot = self.bot_mut(victim).is_some();
         let killer_is_bot = self.owned(killer);
         // Feed positions before any mutable borrow: the kill credits the
@@ -589,6 +719,15 @@ impl Server {
         self.say_chat_event(now, sp, Event::Weapon, "", weapon);
     }
 
+    /// Non-player emitted sound from the plugin: fed to every brain's
+    /// tactics learning (opponent keys are already hashed by the caller).
+    fn on_cue(&mut self, key: u64, pos: Vec3, volume: f32, now: f32) {
+        for b in &mut self.bots {
+            b.brain.tactics.cue(key, pos, volume, now);
+            b.tac_dirty = true;
+        }
+    }
+
     /// Genuine sounds are local: only bots within hearing distance become
     /// aware, never the whole roster.
     fn on_sound(&mut self, slot: i32, pos: Vec3, _volume: f32, now: f32) {
@@ -613,8 +752,9 @@ impl Server {
             "pb_status" => {
                 let players = engine::players();
                 self.log(&format!(
-                    "status: map {} humans {} clients {}/{} bots {}/{} target reserve {} chat {}",
+                    "status: map {} real {} playing {} clients {}/{} bots {}/{} target reserve {} chat {}",
                     self.map,
+                    Self::real(&players),
                     Self::humans(&players),
                     players.len(),
                     engine::max_clients(),
@@ -639,7 +779,7 @@ impl Server {
             }
             "pb_add" => {
                 let players = engine::players();
-                match self.population_decision(Self::humans(&players), &players) {
+                match self.population_decision(&players) {
                     Pop::Add => {
                         let ok = self.add_bot(now);
                         self.log(if ok {
@@ -650,7 +790,9 @@ impl Server {
                     }
                     Pop::Hold => self.log("bot count already at target"),
                     Pop::Kick => {
-                        self.log("add refused: bots only run with exactly one human");
+                        self.log(
+                            "add refused: bots need a real client online and at most one playing",
+                        );
                     }
                 }
             }
@@ -791,7 +933,7 @@ impl Server {
                     },
                 );
             self.log(&format!(
-                "  slot {} {} profile {} k:{} d:{} fwd {:.2} side {:.2} btn {:#06x} vel {vel:.0} flags {flags} max_speed {max_speed:.0} jumps {} pos ({:.0},{:.0},{:.0}) exp {} intent {:?}",
+                "  slot {} {} profile {} k:{} d:{} fwd {:.2} side {:.2} btn {:#06x} vel {vel:.0} flags {flags} max_speed {max_speed:.0} jumps {} pos ({:.0},{:.0},{:.0}) exp {} intent {:?} ping {:.0}ms",
                 b.slot,
                 respawn,
                 self.config.profiles[b.profile].name,
@@ -806,6 +948,7 @@ impl Server {
                 pos[2],
                 b.brain.experience().len(),
                 b.brain.intent(),
+                b.brain.latency_ms,
             ));
         }
     }
@@ -813,6 +956,7 @@ impl Server {
     fn handle_event(&mut self, ev: Ev) {
         let now = engine::time();
         match ev {
+            Ev::Cue { key, pos, volume } => self.on_cue(key, pos, volume, now),
             Ev::Command { name } => self.run_command(&name, now),
             Ev::Death {
                 killer,
@@ -848,11 +992,12 @@ fn nav_path(config_dir: &Path, map: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/nav/{name}.graph")))
 }
 
-/// Per-profile/per-map experience file next to the nav graphs. Keyed by the
-/// profile name (stable when the roster order changes) plus a hash of the
-/// raw names, so distinct inputs never collide even after sanitizing and
-/// `../` style keys cannot escape the directory.
-fn exp_path(config_dir: &Path, profile: &str, map: &str) -> PathBuf {
+/// Per-profile/per-map experience/tactics file next to the nav graphs,
+/// extension chosen by the caller ("exp" / "tac"). Keyed by the profile
+/// name (stable when the roster order changes) plus a hash of the raw
+/// names, so distinct inputs never collide even after sanitizing and `../`
+/// style keys cannot escape the directory.
+fn exp_path(config_dir: &Path, profile: &str, map: &str, ext: &str) -> PathBuf {
     let key = format!(
         "{}_{}-{:016x}",
         sanitize_component(profile, "profile"),
@@ -861,8 +1006,35 @@ fn exp_path(config_dir: &Path, profile: &str, map: &str) -> PathBuf {
     );
     config_dir
         .parent()
-        .map(|p| p.join("exp").join(format!("{key}.exp")))
-        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/exp/{key}.exp")))
+        .map(|p| p.join("exp").join(format!("{key}.{ext}")))
+        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/exp/{key}.{ext}")))
+}
+
+/// Deterministic unit-interval fraction from a config seed and bot slot
+/// (never from the personality): distinct salts give independent streams.
+fn frac_of(seed: u64, slot: i32, salt: u64) -> f32 {
+    let mut h = seed
+        ^ (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    ((h & 0xFFFF) as f32) / 65535.0
+}
+
+/// Target emulated latency for one bot: the average real ping scaled by a
+/// deterministic ±15% offset (per slot and config seed) plus a periodic
+/// 3–7 ms jitter.
+fn latency_target(avg: f32, seed: u64, slot: i32, now: f32) -> f32 {
+    let base = (avg.max(0.0)) * (1.0 + 0.3 * (frac_of(seed, slot, 0x1) - 0.5));
+    let amp = 3.0 + 4.0 * frac_of(seed, slot, 0x2);
+    let w = 0.8 + 0.8 * frac_of(seed, slot, 0x3);
+    (base + amp * (now * w + std::f32::consts::TAU * frac_of(seed, slot, 0x4)).sin()).max(0.0)
+}
+
+/// Frame-rate independent smoothing toward the target.
+fn smooth_latency(cur: f32, target: f32, dt: f32) -> f32 {
+    cur + (target - cur) * (dt * PING_SMOOTH).clamp(0.0, 1.0)
 }
 
 /// FNV-1a over both components separated by a zero byte.
@@ -965,6 +1137,8 @@ pub fn init() {
             next_join: 0.0,
             next_debug: 0.0,
             next_exp_save: 0.0,
+            avg_ping: PING_FALLBACK,
+            next_ping_scan: 0.0,
             debug: false,
             last_now: None,
         });
@@ -995,6 +1169,7 @@ fn run_frame(st: &mut Server) {
     // One players() snapshot per frame serves population, observation and
     // the drive loop; items() is only fetched when a bot can use it.
     let players = engine::players();
+    st.scan_ping(now, &players);
     let any_alive = st.bots.iter().any(Bot::alive);
 
     // 2. Population control. Map changes arrive as plugin init/shutdown
@@ -1007,9 +1182,11 @@ fn run_frame(st: &mut Server) {
 
     // 4. Observe every live client (bots learn from human traffic too).
     for p in &players {
-        if p.alive {
+        // Watchers are nonsolid ghosts: their traffic is never recorded.
+        if p.alive && !p.spectator && !p.proxy {
             let geo = engine::World(p.slot);
-            st.graph.observe(p.slot, p.pos, p.grounded, now, &geo);
+            st.graph
+                .observe(p.slot, p.pos, p.grounded, p.ladder, now, &geo);
         }
     }
 
@@ -1058,7 +1235,13 @@ fn run_frame(st: &mut Server) {
             // changing the experience length; mark dirty so the periodic
             // checkpoint persists them too.
             st.bots[i].exp_dirty = true;
+            st.bots[i].tac_dirty = true;
             let geo = engine::World(slot);
+            // Emulated latency: chase the deterministic per-slot target
+            // (avg real ping ±15% + periodic 3–7 ms jitter) with dt smoothing.
+            let target = latency_target(st.avg_ping, st.config.seed, slot, now);
+            let cur = st.bots[i].brain.latency_ms;
+            st.bots[i].brain.latency_ms = smooth_latency(cur, target, dt);
             let profile: &Profile = &st.config.profiles[st.bots[i].profile];
             let action =
                 st.bots[i]
@@ -1138,6 +1321,16 @@ pub fn pickup(slot: i32, weapon: &str) {
     with_state_or_queue(move || Ev::Pickup { slot, weapon });
 }
 
+/// Non-player emitted sound routed from the plugin (button presses, moving
+/// doors, rotating buttons). `key` is the stable hashed source identity.
+pub fn cue(key: u64, position: Vec3, volume: f32) {
+    with_state_or_queue(move || Ev::Cue {
+        key,
+        pos: position,
+        volume,
+    });
+}
+
 pub fn sound(slot: i32, position: Vec3, volume: f32) {
     with_state_or_queue(move || Ev::Sound {
         slot,
@@ -1155,11 +1348,12 @@ pub fn command(name: &str) {
 
 impl Pop {
     /// Pure rule shared by the frame loop and manual commands: bots exist
-    /// only while exactly one human is online, never exceeding the smaller
-    /// of the configured target and the capacity (reserve kept for foreign
+    /// while at least one real client (watchers included) is online and at
+    /// most one of them is playing, never exceeding the smaller of the
+    /// configured target and the capacity (reserve kept for foreign
     /// clients).
-    pub fn decide(humans: usize, bots: usize, target: usize, capacity: usize) -> Pop {
-        if humans != HUMANS_FOR_BOTS {
+    pub fn decide(real: usize, playing: usize, bots: usize, target: usize, capacity: usize) -> Pop {
+        if real < REAL_MIN || playing > PLAYING_MAX {
             return Pop::Kick;
         }
         if bots < target.min(capacity) {
@@ -1172,7 +1366,9 @@ impl Pop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bot, Pop, RESPAWN_DELAY, STATE, Server, jump_rising};
+    use super::{
+        Bot, Pop, RESPAWN_DELAY, STATE, Server, jump_rising, latency_target, smooth_latency,
+    };
     use crate::brain::Brain;
     use crate::config::Config;
     use crate::navigation::Graph;
@@ -1217,6 +1413,8 @@ mod tests {
             exp_ok: true,
             exp_dirty: false,
             exp_saved_len: 0,
+            tac_ok: true,
+            tac_dirty: false,
         }
     }
 
@@ -1234,6 +1432,8 @@ mod tests {
             graph: Graph::default(),
             bots: Vec::new(),
             map: "crossfire".into(),
+            avg_ping: 50.0,
+            next_ping_scan: 0.0,
             rng: 7,
             items_cache: None,
             next_join: 0.0,
@@ -1244,44 +1444,42 @@ mod tests {
         }
     }
 
+    // (real, playing, bots, target, capacity); the classic solo case has
+    // real == playing == the human count.
     #[test]
-    fn population_zero_or_many_humans_kicks() {
-        assert_eq!(Pop::decide(0, 2, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(2, 3, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(5, 0, 3, 16), Pop::Kick);
+    fn population_zero_or_many_playing_kicks() {
+        assert_eq!(Pop::decide(0, 0, 2, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(2, 2, 3, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(5, 5, 0, 3, 16), Pop::Kick);
     }
 
     #[test]
-    fn population_one_human_grows_to_target_then_holds() {
-        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 2, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 3, 3, 16), Pop::Hold);
-        assert_eq!(Pop::decide(1, 4, 3, 16), Pop::Hold);
+    fn population_one_player_grows_to_target_then_holds() {
+        assert_eq!(Pop::decide(1, 1, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 1, 2, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 1, 3, 3, 16), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, 4, 3, 16), Pop::Hold);
     }
 
     #[test]
     fn population_respects_reserve_capacity() {
         // Capacity 0 (foreign clients filled everything): never add.
-        assert_eq!(Pop::decide(1, 0, 3, 0), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, 0, 3, 0), Pop::Hold);
         // Target clamps to capacity.
-        assert_eq!(Pop::decide(1, 1, 3, 2), Pop::Add);
-        assert_eq!(Pop::decide(1, 2, 3, 2), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, 1, 3, 2), Pop::Add);
+        assert_eq!(Pop::decide(1, 1, 2, 3, 2), Pop::Hold);
     }
 
     #[test]
-    fn population_follows_human_count_walk() {
-        // 0 -> 1 -> 2 -> 3 humans: bots join only at exactly one, kick the
-        // moment it changes; then back to 1 (join again) and 0 (kick).
-        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 1, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 2, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(1, 3, 3, 16), Pop::Hold);
-        assert_eq!(Pop::decide(2, 3, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(3, 0, 3, 16), Pop::Kick);
-        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
-        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
+    fn population_watchers_only_still_runs_bots() {
+        // Watchers are real clients but not playing: bots join and duel.
+        assert_eq!(Pop::decide(1, 0, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(3, 0, 1, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(3, 1, 2, 3, 16), Pop::Add);
+        // ...but no real client at all means no bots.
+        assert_eq!(Pop::decide(0, 0, 1, 3, 16), Pop::Kick);
+        // A second playing human kicks them.
+        assert_eq!(Pop::decide(2, 2, 2, 3, 16), Pop::Kick);
     }
 
     #[test]
@@ -1308,10 +1506,10 @@ mod tests {
         // exist; 2 slots with 1 human -> no room for any bot.
         let one = [player(1, false, false)];
         assert_eq!(st.bot_capacity(&one, 4), 2);
-        assert_eq!(Pop::decide(1, 2, st.config.bot_count, 2), Pop::Hold);
-        assert_eq!(Pop::decide(1, 1, st.config.bot_count, 2), Pop::Add);
+        assert_eq!(Pop::decide(1, 1, 2, st.config.bot_count, 2), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, 1, st.config.bot_count, 2), Pop::Add);
         assert_eq!(st.bot_capacity(&one, 2), 0);
-        assert_eq!(Pop::decide(1, 0, st.config.bot_count, 0), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, 0, st.config.bot_count, 0), Pop::Hold);
     }
 
     #[test]
@@ -1328,25 +1526,34 @@ mod tests {
         dead.alive = false;
         let two = [dead, observer(2)];
         assert_eq!(Server::humans(&two), 1);
+        // Watchers still count as real clients for the solo rule.
+        assert_eq!(Server::real(&two), 2);
         // 4 slots, 1 reserve, 2 clients (human + observer) -> 1 bot allowed.
         assert_eq!(st.bot_capacity(&two, 4), 1);
         assert_eq!(
-            Pop::decide(Server::humans(&two), 0, st.config.bot_count, 1),
+            Pop::decide(2, Server::humans(&two), 0, st.config.bot_count, 1),
             Pop::Add
         );
         // A second playing human makes it two -> bots must be kicked.
-        let full = [human(1), dead, observer(2)];
+        let full = [human(3), dead, observer(2)];
         assert_eq!(Server::humans(&full), 2);
+        assert_eq!(Server::real(&full), 3);
         assert_eq!(
-            Pop::decide(Server::humans(&full), 1, st.config.bot_count, 1),
+            Pop::decide(3, Server::humans(&full), 1, st.config.bot_count, 1),
             Pop::Kick
         );
-        // Observer alone: zero playing humans -> no bots.
+        // Observer alone: watchers-only session keeps bots running.
         let alone = [observer(1)];
         assert_eq!(Server::humans(&alone), 0);
         assert_eq!(
-            Pop::decide(0, 1, st.config.bot_count, st.bot_capacity(&alone, 4)),
-            Pop::Kick
+            Pop::decide(
+                Server::real(&alone),
+                Server::humans(&alone),
+                1,
+                st.config.bot_count,
+                st.bot_capacity(&alone, 4)
+            ),
+            Pop::Add
         );
     }
     #[test]
@@ -1370,11 +1577,13 @@ mod tests {
             super::death(3, 3, "glock");
             super::command("pb_status");
             super::hear(1, "hello");
-            assert_eq!(super::PENDING.with(|q| q.borrow().len()), 3);
+            super::cue(0xA11CE, Vec3::new(1.0, 2.0, 3.0), 1.0);
+            assert_eq!(super::PENDING.with(|q| q.borrow().len()), 4);
         });
         // Queued events survive until the next frame drains them.
         let drained = super::drain_pending();
-        assert_eq!(drained.len(), 3);
+        assert_eq!(drained.len(), 4);
+        assert!(matches!(drained[3], super::Ev::Cue { key: 0xA11CE, .. }));
         STATE.with(|c| *c.borrow_mut() = None);
     }
 
@@ -1411,22 +1620,139 @@ mod tests {
     fn exp_paths_are_sanitized_stable_and_collision_free() {
         let dir = PathBuf::from("valve/addons/paravibe/config");
         // Traversal attempts stay inside the exp directory.
-        let p = super::exp_path(&dir, "../../etc", "../maps");
+        let p = super::exp_path(&dir, "../../etc", "../maps", "exp");
         assert!(p.starts_with("valve/addons/paravibe/exp/"));
         assert!(!p.to_string_lossy().contains(".."));
         // Stable per (profile, map) regardless of call order or roster order.
-        let a = super::exp_path(&dir, "sniper", "crossfire");
-        assert_eq!(a, super::exp_path(&dir, "sniper", "crossfire"));
+        let a = super::exp_path(&dir, "sniper", "crossfire", "exp");
+        assert_eq!(a, super::exp_path(&dir, "sniper", "crossfire", "exp"));
         // Distinct inputs never share a file, even after sanitizing.
-        let b = super::exp_path(&dir, "sniper", "de_..map");
-        let c = super::exp_path(&dir, "sniper", "de map");
+        let b = super::exp_path(&dir, "sniper", "de_..map", "exp");
+        let c = super::exp_path(&dir, "sniper", "de map", "exp");
         assert_ne!(a, b);
         assert_ne!(b, c);
         // Swapped names differ.
         assert_ne!(
-            super::exp_path(&dir, "sniper", "crossfire"),
-            super::exp_path(&dir, "crossfire", "sniper")
+            super::exp_path(&dir, "sniper", "crossfire", "exp"),
+            super::exp_path(&dir, "crossfire", "sniper", "exp")
         );
+    }
+
+    #[test]
+    fn tac_path_is_exp_sibling() {
+        let dir = PathBuf::from("valve/addons/paravibe/config");
+        let exp = super::exp_path(&dir, "sniper", "crossfire", "exp");
+        let tac = super::exp_path(&dir, "sniper", "crossfire", "tac");
+        assert!(tac.to_string_lossy().ends_with(".tac"));
+        assert_eq!(
+            exp.with_extension(""),
+            tac.with_extension(""),
+            "same stem: the .tac file sits next to its .exp file"
+        );
+    }
+
+    #[test]
+    fn latency_target_is_deterministic_within_bounds() {
+        // Deterministic per (seed, slot, now); never derived from personality.
+        assert_eq!(
+            latency_target(80.0, 7, 3, 12.5),
+            latency_target(80.0, 7, 3, 12.5)
+        );
+        // ±15% base offset with at most 7 ms jitter: the target never
+        // strays further than that from the average ping.
+        for slot in 1..8i32 {
+            for now in [0.0, 3.3, 17.7, 42.0] {
+                let t = latency_target(80.0, 7, slot, now);
+                assert!(t > 80.0 * 0.85 - 7.0 && t < 80.0 * 1.15 + 7.0);
+                let t0 = latency_target(0.0, 7, slot, now);
+                assert!(t0 > -7.0 && t0 < 7.0, "jitter alone stays within ±7ms");
+            }
+        }
+        // Jitter amplitude range (offset 0, zero ping): 3..=7 ms.
+        let lo = (0..64)
+            .map(|slot| super::frac_of(7, slot, 0x2))
+            .fold(f32::INFINITY, f32::min);
+        let hi = (0..64)
+            .map(|slot| super::frac_of(7, slot, 0x2))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(lo >= 0.0 && hi < 1.0);
+        assert_eq!(smooth_latency(10.0, 30.0, 0.0), 10.0);
+        assert_eq!(smooth_latency(10.0, 30.0, 100.0), 30.0);
+        let mid = smooth_latency(10.0, 30.0, 0.016);
+        assert!(mid > 10.0 && mid < 30.0);
+    }
+
+    #[test]
+    fn ping_average_falls_back_to_fifty() {
+        assert_eq!(Server::ping_average([]), 50.0);
+        assert_eq!(Server::ping_average([40, 60]), 50.0);
+        assert_eq!(Server::ping_average([100]), 100.0);
+        // Clients that have not reported yet (0 or negative) are skipped;
+        // when nothing else reports, the 50 ms fallback kicks in.
+        assert_eq!(Server::ping_average([0, 0, -1]), 50.0);
+        assert_eq!(Server::ping_average([0, 70, 30]), 50.0);
+        // Clamped from below: the target is never a negative latency.
+        assert!(latency_target(0.0, 7, 1, 0.0) >= 0.0);
+    }
+
+    #[test]
+    fn scan_ping_averages_only_real_clients() {
+        // Fake client (our bot), proxy spectator and a real watcher are in
+        // the mix: only the human and the watcher count as real, and only
+        // the human counts as playing. engine::ping_ms is FFI and cannot be
+        // faked here, so the filter is asserted on the pure predicates; the
+        // mixed-ping average feeds those two slots in scan_ping.
+        let human = player(1, false, false);
+        let watcher = crate::world::Player {
+            spectator: true,
+            ..player(2, false, false)
+        };
+        let fake = player(3, true, false);
+        let proxy = player(4, false, true);
+        let mix = [human, watcher, fake, proxy];
+        assert_eq!(Server::real(&mix), 2);
+        assert_eq!(Server::humans(&mix), 1);
+        assert_eq!(Server::ping_average([33, 66]), 49.5);
+        // A session with only bots and proxies online keeps the fallback.
+        let only = [fake, proxy];
+        assert_eq!(Server::real(&only), 0);
+        assert_eq!(Server::ping_average([]), 50.0);
+    }
+
+    #[test]
+    fn tactics_lifecycle_saves_loads_and_guards_unreadable_files() {
+        let tmp = std::env::temp_dir().join(format!("paravibe_tac_test_{}", std::process::id()));
+        let mut st = server(2, 2, 0);
+        st.config_dir = tmp.join("config");
+        st.bots = vec![bot(2, 0, false)];
+
+        // Force-save a dirty tactics state, then reload it into the brain.
+        st.bots[0].tac_dirty = true;
+        st.save_bot_tactics(2, true);
+        let path = st.tac_file("p0", "crossfire");
+        assert!(path.exists());
+        st.bots[0].brain.tactics = crate::tactics::Tactics::default();
+        st.load_bot_tactics(2);
+        assert!(st.bots[0].tac_ok);
+
+        // Clean (undirty, unforced) checkpoints write nothing new while the
+        // experience is empty — but a dirty tactics file is still written.
+        std::fs::remove_file(&path).unwrap();
+        st.bots[0].tac_dirty = false;
+        st.save_bot_experience(2, false);
+        assert!(!path.exists(), "clean tactics: no checkpoint write");
+        st.bots[0].tac_dirty = true;
+        st.save_bot_experience(2, false);
+        assert!(path.exists(), "dirty tactics: written alongside empty exp");
+
+        // Corrupt the file: load fails, the bot is read-only, saves skip it.
+        std::fs::write(&path, b"garbage").unwrap();
+        st.load_bot_tactics(2);
+        assert!(!st.bots[0].tac_ok);
+        st.save_bot_tactics(2, true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"garbage");
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -1442,6 +1768,7 @@ mod tests {
             .brain
             .experience_mut()
             .kill(Vec3::new(1.0, 2.0, 3.0));
+        st.bots[0].exp_dirty = true;
         st.save_bot_experience(2, true);
         let path = st.exp_file("p0", "crossfire");
         assert!(path.exists());

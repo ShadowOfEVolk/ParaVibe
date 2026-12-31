@@ -184,8 +184,9 @@ const M_WEAPPICKUP: u8 = 5;
 const M_ITEMPICKUP: u8 = 6;
 const M_DEATHMSG: u8 = 7;
 const M_SAYTEXT: u8 = 8;
+const M_DAMAGE: u8 = 9;
 
-const KNOWN_MSGS: [(&str, u8); 8] = [
+const KNOWN_MSGS: [(&str, u8); 9] = [
     ("WeaponList", M_WEAPONLIST),
     ("CurWeapon", M_CURWEAPON),
     ("AmmoX", M_AMMOX),
@@ -194,7 +195,12 @@ const KNOWN_MSGS: [(&str, u8); 8] = [
     ("ItemPickup", M_ITEMPICKUP),
     ("DeathMsg", M_DEATHMSG),
     ("SayText", M_SAYTEXT),
+    ("Damage", M_DAMAGE),
 ];
+
+/// Seconds a slot's hurt latch stays live after its Damage user message
+/// (roughly one flinch animation); pure boolean feedback, no amount.
+const HURT_LATCH: f32 = 0.15;
 
 /// HLDM weapon id 4 = MP5 (9mmAR); its secondary ammo type is the grenades.
 const MP5_ID: usize = 4;
@@ -220,9 +226,10 @@ struct Inv {
 
 struct Table {
     kinds: [u8; 256], // user msg id -> M_* kind (0 = unknown)
-    resolved: [bool; 8],
+    resolved: [bool; KNOWN_MSGS.len()],
     weapons: [Option<WeaponDef>; MAX_SLOT + 1], // by weapon id 1..=32
     invs: [Inv; MAX_SLOT + 1],                  // by slot 1..=32
+    hurt: [f32; MAX_SLOT + 1],                  // by slot: latch expiry time
     last_hear: (u64, f32),                      // say dedup: (hash, time)
 }
 
@@ -230,13 +237,14 @@ impl Table {
     const fn new() -> Self {
         Table {
             kinds: [0; 256],
-            resolved: [false; 8],
+            resolved: [false; KNOWN_MSGS.len()],
             weapons: [const { None }; MAX_SLOT + 1],
             invs: [Inv {
                 active: 0,
                 clip: 0,
                 ammo_type: [0; 32],
             }; MAX_SLOT + 1],
+            hurt: [0.0; MAX_SLOT + 1],
             last_hear: (0, 0.0),
         }
     }
@@ -286,7 +294,7 @@ fn resolve_kinds(t: &mut Table) {
     }
 }
 
-fn hash(s: &[u8]) -> u64 {
+pub(crate) fn hash(s: &[u8]) -> u64 {
     s.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
@@ -341,6 +349,17 @@ pub fn with_weapon(sel: &str, run: impl FnOnce()) {
             RET.with(|r| r.borrow_mut().clear());
         }
     });
+}
+
+/// True while the slot's hurt latch is live: a Damage user message landed
+/// within the last [`HURT_LATCH`] seconds. Cleared by disconnect and map
+/// change (Table reset); never exposes the damage amount.
+pub(crate) fn hurt_feedback(slot: i32) -> bool {
+    if !(1..=MAX_SLOT as i32).contains(&slot) {
+        return false;
+    }
+    let now = engine::time();
+    tbl(|t| now < t.hurt[slot as usize])
 }
 
 /// Inventory snapshot for a slot (1-based): (active weapon id, clip, ammo).
@@ -491,7 +510,10 @@ unsafe extern "C" fn h_client_disconnect(ent: *mut edict_t) {
     let mres = guard(|| {
         let slot = if ent.is_null() { 0 } else { engine::index(ent) };
         if (1..=MAX_SLOT as i32).contains(&slot) {
-            tbl(|t| t.invs[slot as usize] = Inv::default());
+            tbl(|t| {
+                t.invs[slot as usize] = Inv::default();
+                t.hurt[slot as usize] = 0.0;
+            });
             // Drop this slot's still-unflushed game messages: they describe a
             // client that no longer exists. try_borrow_mut: PENDING may be
             // borrowed by a reentrant flush higher in the call stack.
@@ -690,13 +712,54 @@ unsafe extern "C" fn h_emit_sound(
     pitch: c_int,
 ) {
     let mres = guard(|| {
-        let _ = (channel, sample, attenuation, f_flags, pitch);
+        let _ = (channel, attenuation, f_flags, pitch);
         if !entity.is_null() {
             let slot = engine::index(entity);
+            // SAFETY: edict from the engine, server thread; field read only.
+            let pos: Vec3 = unsafe { (*entity).v.origin };
             if (1..=MAX_SLOT as i32).contains(&slot) {
-                // SAFETY: edict from the engine, server thread; field read only.
-                let pos: Vec3 = unsafe { (*entity).v.origin };
+                // Ordinary player sound: per-player hearing, unchanged.
                 server::sound(slot, pos, volume);
+            } else if let Some(key) = sample_key(sample) {
+                // World/brush emitters (doors, buttons, worldspawn): hearing
+                // cue keyed by the stable sample hash; no path is ever stored.
+                server::cue(key, pos, volume);
+            }
+        }
+        MRES_IGNORED
+    });
+    set_mres(mres);
+}
+
+/// Stable FNV-1a 64 over the sample's raw bytes (never the path itself);
+/// `None` for null/empty samples.
+fn sample_key(sample: *const c_char) -> Option<u64> {
+    if sample.is_null() {
+        return None;
+    }
+    // SAFETY: engine-owned NUL-terminated sample name, read-only.
+    let bytes = unsafe { CStr::from_ptr(sample) }.to_bytes();
+    (!bytes.is_empty()).then(|| hash(bytes))
+}
+
+/// pfnEmitAmbientSound (ambient_generic & co): always a non-player world
+/// sound, so it is always a cue. Position is authoritative here (the engine
+/// passes the ambient origin, entity may be null).
+unsafe extern "C" fn h_emit_ambient_sound(
+    _entity: *mut edict_t,
+    pos: *mut f32,
+    sample: *const c_char,
+    volume: f32,
+    _attenuation: f32,
+    _f_flags: c_int,
+    _pitch: c_int,
+) {
+    let mres = guard(|| {
+        if let Some(key) = sample_key(sample) {
+            if !pos.is_null() {
+                // SAFETY: engine passes 3 readable floats for ambient sounds.
+                let origin = unsafe { Vec3::from_array([*pos, *pos.add(1), *pos.add(2)]) };
+                server::cue(key, origin, volume);
             }
         }
         MRES_IGNORED
@@ -778,6 +841,7 @@ fn fill_engine_table(t: *mut enginefuncs_t) {
         (*t).pfnCmd_Argv = Some(h_cmd_argv);
         (*t).pfnCmd_Args = Some(h_cmd_args);
         (*t).pfnEmitSound = Some(h_emit_sound);
+        (*t).pfnEmitAmbientSound = Some(h_emit_ambient_sound);
         (*t).pfnPlaybackEvent = Some(h_playback_event);
     }
 }
@@ -906,6 +970,13 @@ fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
             let weapon = r.string();
             server::death(killer, victim, &weapon);
         }
+        M_DAMAGE => {
+            // HUD damage-type updates may carry no new damage.
+            if valid_slot && bytes.len() >= 2 && (bytes[0] != 0 || bytes[1] != 0) {
+                let now = engine::time();
+                tbl(|t| t.hurt[slot as usize] = now + HURT_LATCH);
+            }
+        }
         M_SAYTEXT => {
             let eid = r.byte();
             let text = r.string();
@@ -936,6 +1007,26 @@ fn dispatch_message(id: i32, slot: i32, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_latch_expiry_and_clears() {
+        TABLE.with(|t| *t.borrow_mut() = Table::new());
+        TABLE.with(|t| t.borrow_mut().kinds[40] = M_DAMAGE);
+        // engine::time() is 0.0 without an engine: expiry lands at +0.15s,
+        // so the latch reads live right after the message.
+        dispatch_message(40, 6, &[10, 20, 0, 0, 0, 0]);
+        assert!(hurt_feedback(6));
+        assert!(!hurt_feedback(7), "latch is per slot");
+        // Disconnect-style clear: exactly that slot.
+        tbl(|t| t.hurt[6] = 0.0);
+        assert!(!hurt_feedback(6));
+        // Empty delivery is inert (dispatch bails before the match).
+        dispatch_message(40, 8, &[]);
+        assert!(!hurt_feedback(8));
+        // Out-of-range slots never latch.
+        assert!(!hurt_feedback(0));
+        assert!(!hurt_feedback(33));
+    }
 
     #[test]
     fn playback_event_origin_fallback() {

@@ -58,6 +58,11 @@ pub struct Player {
     pub proxy: bool,
     /// GoldSrc observer (FL_SPECTATOR, or iuser1 > 0 while nonsolid).
     pub spectator: bool,
+    /// Stable nonzero name hash (engine::opponent_key); 0 = no identity.
+    pub identity: u64,
+    /// This slot took damage within the last ~0.15 s (Damage message latch
+    /// or a positive dmg_take caught in the snapshot). No amount attached.
+    pub hurt_feedback: bool,
 }
 
 /// Pickup item view.
