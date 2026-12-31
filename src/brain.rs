@@ -404,14 +404,15 @@ impl Brain {
 
         // ---- tactical button: press IN_USE near usable targets. Urgent
         // combat (a visible enemy) always outranks it. ----
-        let use_spot =
-            if self.visible.is_none() && !matches!(self.intent(), "heal" | "ambush" | "shelter") {
-                self.tactics
-                    .use_button(me, now, geo)
-                    .filter(|p| me.pos.distance(*p) <= USE_REACH)
-            } else {
-                None
-            };
+        let use_spot = if self.visible.is_none()
+            && !matches!(self.intent(), "heal" | "ambush" | "shelter" | "position")
+        {
+            self.tactics
+                .use_button(me, now, geo)
+                .filter(|p| me.pos.distance(*p) <= USE_REACH)
+        } else {
+            None
+        };
 
         // ---- steering every frame (personal danger lowers bad edges) ----
         let dest = self.route.steer_with_experience(
@@ -495,20 +496,19 @@ impl Brain {
         } else {
             self.scan_center = f32::NAN;
         }
+        let watch = if holding && self.intent() == "position" {
+            self.strategy
+                .watch(now)
+                .map(|p| angles_from_dir(p - me.eye))
+        } else {
+            None
+        };
         let desired_yaw = if engaged {
             atk.angles.y
+        } else if let Some(view) = watch {
+            view.y + 6.0 * (now * 1.5).sin()
         } else if holding {
-            // Prefer the direction of the last observed traffic sector:
-            // look toward it (view only — never aim or fire through cover;
-            // combat still overrides when someone is actually visible).
-            // No known sector: scan around the entry heading.
-            // The watch direction is the sector's *center*, not a fixed
-            // azimuth: keep the sine sweep so the view keeps moving.
-            let center = match self.strategy.experience.watch_target(me.pos) {
-                Some(p) => angles_from_dir(Vec3::new(p.x - me.pos.x, p.y - me.pos.y, 0.0)).y,
-                None => self.scan_center,
-            };
-            center + 70.0 * (now * 0.45).sin()
+            self.scan_center + 70.0 * (now * 0.45).sin()
         } else {
             let d = dest - me.pos;
             if Vec3::new(d.x, d.y, 0.0).length() > 16.0 {
@@ -523,7 +523,7 @@ impl Brain {
             desired_yaw
         } else {
             let err = (desired_yaw - me.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let max = TURN_RATE * dt;
+            let max = if watch.is_some() { 120.0 } else { TURN_RATE } * dt;
             me.yaw + err.clamp(-max, max)
         };
         let motion = if holding {
@@ -651,8 +651,13 @@ impl Brain {
         a.angles = if engaged {
             Vec3::new(atk.angles.x, atk.angles.y, 0.0)
         } else if holding {
-            // Holding: level view at the smoothed scan yaw.
-            Vec3::new(0.0, face_yaw, 0.0)
+            let pitch = watch.map_or(0.0, |view| view.x);
+            let step = 90.0 * dt;
+            Vec3::new(
+                me.pitch + (pitch - me.pitch).clamp(-step, step),
+                face_yaw,
+                0.0,
+            )
         } else {
             // Nobody in sight: face where we actually walk (a moving bot adds
             // the corner peek); a standing bot keeps a neutral view instead of

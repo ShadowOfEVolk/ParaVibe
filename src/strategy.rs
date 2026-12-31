@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::experience::Experience;
+use crate::experience::{Experience, camp_ready};
 use crate::supplies;
 use crate::world::{Geometry, Item, Player, Profile};
 use glam::Vec3;
@@ -47,6 +47,19 @@ const SEARCH_REACH: f32 = 96.0;
 const SEARCH_TIME: f32 = 12.0;
 /// A new contact within this distance of a checked spot is the same contact.
 const CHECK_SPACING: f32 = 160.0;
+
+/// Base score of holding the current good overlook: always beats rotation.
+const HOLD_SCORE: f32 = EXPLORE_SCORE + 15.0;
+/// Extra pull while idle: a good perch outranks aimless wandering.
+const HOLD_IDLE_BONUS: f32 = 25.0;
+/// A perch hold is bounded: watch the entrances ~this long, then rotate.
+const WATCH_COMMIT: f32 = 8.0;
+/// After leaving a perch it cannot be re-camped for this long.
+const RECAMPS_COOLDOWN: f32 = 20.0;
+/// Expensive overlook geometry probing runs at most this often.
+const OVERLOOK_PROBE: f32 = 1.0;
+/// Watch targets alternate on this period during a perch hold.
+const WATCH_SWING: f32 = 4.0;
 
 /// A committed item trip gets this long beyond the commit window to produce
 /// any gain (health / armor / ammo / gear) before the item is banned.
@@ -191,6 +204,13 @@ pub struct Strategy {
     search_deadline: f32,
     /// What the last chosen goal was for (debug).
     intent: &'static str,
+    /// Cached watch targets of the active perch hold.
+    watch_spots: Option<[Vec3; 2]>,
+    on_perch: bool,
+    /// Earliest next (expensive) overlook probe.
+    next_probe: f32,
+    /// (perch, until): a just-left perch that must not be re-camped yet.
+    recamp: Option<(Vec3, f32)>,
     /// Learning of firing/ambush sites from observed fights.
     pub(crate) experience: Experience,
 }
@@ -199,6 +219,24 @@ impl Strategy {
     /// Goal currently pursued, for debug tooling.
     pub(crate) fn intent(&self) -> &'static str {
         self.intent
+    }
+
+    /// Look direction during an active perch hold: the two overlook targets
+    /// alternate on a fixed period. None outside an active hold.
+    pub(crate) fn watch(&self, now: f32) -> Option<Vec3> {
+        if self.purpose != Some(Purpose::Learned) || now >= self.commit_until {
+            return None;
+        }
+        let spots = self.watch_spots?;
+        let elapsed = now - (self.commit_until - WATCH_COMMIT);
+        Some(spots[((elapsed / WATCH_SWING) as usize) % spots.len()])
+    }
+
+    /// True while `pos` sits inside the no-recamp cooldown of a perch we
+    /// just held and left.
+    fn recamping(&self, pos: Vec3, now: f32) -> bool {
+        self.recamp
+            .is_some_and(|(p, until)| now < until && p.distance(pos) < SEARCH_REACH)
     }
 
     /// Pick a destination by utility competition, or None ("rotate on your
@@ -246,6 +284,14 @@ impl Strategy {
         // for a while so we don't re-commit to it every commit window.
         self.observe_trip(me, now);
 
+        // A perch hold is bounded: once its window runs out it ends — with
+        // a recamp cooldown when we actually held the spot, so the bot
+        // rotates away instead of immediately re-camping the same perch.
+        if self.on_perch && now >= self.commit_until {
+            self.recamp = self.goal.map(|p| (p, now + RECAMPS_COOLDOWN));
+            self.explore();
+        }
+
         // Investigation continuation: conclude at arrival or when the
         // approach budget runs out; otherwise it competes as a candidate.
         let mut invest_goal = None;
@@ -264,7 +310,7 @@ impl Strategy {
         }
 
         // Fixed-size candidate slots; at most one per priority.
-        let mut cands = [None, None, None, None];
+        let mut cands = [None, None, None, None, None];
 
         // 1. Threat: a visible enemy is an interrupt; only a fully depleted
         //    bot (dry gauss, no other gun) skips the fight.
@@ -304,6 +350,29 @@ impl Strategy {
             });
         }
 
+        // An active perch hold is kept for the whole hold window despite
+        // rescoring; a threat, a heal need or a fresh contact bypass it at
+        // once (combat never freezes).
+        let heal_wants_out = me.health < 100.0
+            && (me.health < health_seek_threshold(profile)
+                || items.iter().any(|it| {
+                    is_health_item(&it.classname)
+                        && self.experience.knows_item(it.pos, &it.classname)
+                }));
+        if self.on_perch
+            && camp_ready(me)
+            && me.grounded
+            && !me.ladder
+            && me.water == 0
+            && self.goal.is_some_and(|g| me.pos.distance(g) < 48.0)
+            && enemy.is_none()
+            && invest.is_none()
+            && !heal_wants_out
+        {
+            self.intent = "position";
+            return self.goal;
+        }
+
         // 3. Fetch: heal / gear / armor / ammo by utility.
         if let Some(c) = self.best_item(me, items, profile, now, geo, &w) {
             cands[2] = Some(c);
@@ -311,10 +380,51 @@ impl Strategy {
 
         // 4. Learned firing/ambush site from our own observed fights.
         if let Some((pos, sc)) = self.experience.best(me, profile, items, geo) {
-            cands[3] = Some(Cand {
-                score: sc * w.learned / 100.0,
+            if !self.recamping(pos, now) {
+                cands[3] = Some(Cand {
+                    score: sc * w.learned / 100.0,
+                    purpose: Purpose::Learned,
+                    dest: pos,
+                    intent: "position",
+                    urgent: false,
+                });
+            }
+        }
+
+        // 5. Hold the current good overlook (balcony, vantage) even on a
+        //    first visit: probed at a throttled cadence while exploring or
+        //    during a non-urgent fetch; it outranks rotation and can preempt
+        //    a weak fetch, never an emergency. Deliberately "sometimes":
+        //    only some spots pull hard enough to stop for.
+        let holding = self.purpose == Some(Purpose::Learned);
+        let mut probe_spots = None;
+        if !holding
+            && camp_ready(me)
+            && me.grounded
+            && !me.ladder
+            && me.water == 0
+            && me.health >= PANIC_HEALTH
+            && enemy.is_none()
+            && invest.is_none()
+            && !heal_wants_out
+            && (self.purpose.is_none()
+                || (matches!(self.purpose, Some(Purpose::Item(_)))
+                    && me.health >= health_seek_threshold(profile)))
+            && now >= self.next_probe
+            && !self.recamping(me.pos, now)
+        {
+            self.next_probe = now + OVERLOOK_PROBE;
+            probe_spots = self.experience.overlook(me, geo);
+        }
+        if probe_spots.is_some() && !self.recamping(me.pos, now) {
+            let mut score = HOLD_SCORE;
+            if self.purpose.is_none() {
+                score += HOLD_IDLE_BONUS;
+            }
+            cands[4] = Some(Cand {
+                score,
                 purpose: Purpose::Learned,
-                dest: pos,
+                dest: me.pos,
                 intent: "position",
                 urgent: false,
             });
@@ -355,11 +465,21 @@ impl Strategy {
             ..
         } = pick;
         self.intent = intent;
-        Some(self.set_goal(me, dest, purpose, now))
+        self.set_goal(me, dest, purpose, now);
+        self.on_perch = purpose == Purpose::Learned && me.pos.distance(dest) < 48.0;
+        self.watch_spots = if self.on_perch {
+            self.commit_until = now + WATCH_COMMIT;
+            probe_spots.or_else(|| self.experience.overlook(me, geo))
+        } else {
+            None
+        };
+        Some(dest)
     }
 
     /// Exploration fallback: nothing worth doing, release the goal.
     fn explore(&mut self) -> Option<Vec3> {
+        self.on_perch = false;
+        self.watch_spots = None;
         self.intent = "explore";
         self.goal = None;
         self.purpose = None;
@@ -1445,5 +1565,143 @@ mod tests {
             Some(_) => assert_eq!(s.intent(), "position", "learned site competes"),
             None => assert_eq!(s.intent(), "explore"),
         }
+    }
+
+    /// Geometry whose every ray lands on walkable lower ground 800u out:
+    /// a balcony-style perch with real overlook targets below.
+    struct PerchGeo;
+    impl Geometry for PerchGeo {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            let f = if to.z < -192.0 {
+                (from.z + 192.0) / (from.z - to.z)
+            } else {
+                1.0
+            };
+            Trace {
+                fraction: f,
+                end: from.lerp(to, f),
+                normal: Vec3::Z,
+                ..Default::default()
+            }
+        }
+        fn hull(&self, _from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            let mut t = Trace::default();
+            t.end = to;
+            t.fraction = 1.0;
+            t
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+
+    fn perch_bot() -> Player {
+        Player {
+            health: 100.0,
+            armor: 100.0,
+            weapons: 1 << GAUSS_BIT,
+            ammo: {
+                let mut a = [0; 32];
+                a[GAUSS_AMMO_SLOT] = 50;
+                a
+            },
+            ..me()
+        }
+    }
+
+    #[test]
+    fn watch_alternates_only_during_an_active_hold() {
+        let mut s = Strategy::default();
+        let a = Vec3::new(1.0, 0.0, 0.0);
+        let b = Vec3::new(0.0, 1.0, 0.0);
+        s.watch_spots = Some([a, b]);
+        assert!(s.watch(0.0).is_none(), "no hold, no watch");
+        s.purpose = Some(Purpose::Learned);
+        s.commit_until = 8.0;
+        assert_eq!(s.watch(1.0), Some(a), "first watch target");
+        assert_eq!(s.watch(4.5), Some(b), "alternates to the second target");
+        assert!(s.watch(8.5).is_none(), "hold expired: no watch");
+        s.commit_until = 8.0;
+        s.purpose = Some(Purpose::Combat);
+        assert!(s.watch(1.0).is_none(), "watch only during a position hold");
+    }
+
+    #[test]
+    fn holds_good_overlook_on_first_visit_bounded_then_rotates() {
+        let mut s = Strategy::default();
+        let m = perch_bot();
+        let dest = s
+            .choose(&m, None, None, &[], &profile(), 1.0, &PerchGeo)
+            .unwrap();
+        assert_eq!(dest, m.pos, "first visit: holds the current good overlook");
+        assert_eq!(s.intent(), "position");
+        assert_eq!(s.commit_until, 1.0 + WATCH_COMMIT, "hold is bounded 6-10s");
+        // Rival rescored during the window: the hold keeps its seat.
+        let rival = [item(2, "item_battery", Vec3::new(300.0, 100.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&m, None, None, &rival, &profile(), 2.0, &PerchGeo)
+                .unwrap(),
+            m.pos,
+            "committed hold survives rescoring"
+        );
+        // Wounded: a heal need bypasses the hold immediately.
+        let mut hurt = perch_bot();
+        hurt.health = 50.0;
+        assert!(
+            s.choose(&hurt, None, None, &[], &profile(), 3.0, &PerchGeo)
+                .is_none(),
+            "heal need releases the hold"
+        );
+        assert_ne!(s.purpose, Some(Purpose::Learned));
+
+        // Fresh hold, then a threat: combat bypasses at once.
+        let mut s2 = Strategy::default();
+        let _ = s2.choose(&m, None, None, &[], &profile(), 10.0, &PerchGeo);
+        assert_eq!(s2.purpose, Some(Purpose::Learned));
+        let e = enemy_at(Vec3::new(700.0, 0.0, 0.0));
+        let _ = s2.choose(&m, Some(&e), None, &[], &profile(), 11.0, &PerchGeo);
+        assert_eq!(
+            s2.purpose,
+            Some(Purpose::Combat),
+            "threat bypasses the hold"
+        );
+        assert_ne!(s2.intent(), "position", "combat never freezes");
+
+        // Hold runs out its window at the perch: rotate away, cooldown set.
+        let mut s3 = Strategy::default();
+        let _ = s3.choose(&m, None, None, &[], &profile(), 20.0, &PerchGeo);
+        assert_eq!(s3.goal, Some(m.pos));
+        assert!(
+            s3.choose(
+                &m,
+                None,
+                None,
+                &[],
+                &profile(),
+                20.0 + WATCH_COMMIT + 0.5,
+                &PerchGeo
+            )
+            .is_none(),
+            "after the bounded window the bot rotates instead of re-camping"
+        );
+        assert!(s3.recamp.is_some(), "vacated perch enters the cooldown");
+        assert_eq!(s3.intent(), "explore", "normal exploration resumes");
+        assert!(
+            s3.choose(&m, None, None, &[], &profile(), 29.0, &PerchGeo)
+                .is_none(),
+            "same perch stays blocked during the cooldown"
+        );
+        // A different spot far from the vacated perch can be held again.
+        let away = Player {
+            pos: Vec3::new(0.0, 200.0, 0.0),
+            eye: Vec3::new(0.0, 200.0, 32.0),
+            ..perch_bot()
+        };
+        assert_eq!(
+            s3.choose(&away, None, None, &[], &profile(), 30.0, &PerchGeo)
+                .unwrap(),
+            away.pos,
+            "another good overlook may be held"
+        );
     }
 }

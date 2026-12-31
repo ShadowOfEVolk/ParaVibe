@@ -101,7 +101,9 @@ The [dictionaries](config/personalities) include strong language. Disable chat f
 
 The route graph answers *how to get there*. Each character separately learns *where it pays to go* on each map. A busy approach to the Tau Cannon can be worth watching even if the bot already has one. A kill rewards the shooter's position, not the victim's. A bot can keep its distance from a dangerous corridor without every other character inheriting that preference.
 
-These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit. A bot holding a position scans for movement and leaves if the area stays empty. The server needs write access to save what the bots learn between sessions.
+These are competing goals, not a shopping list. Grok favors a fight, Codex puts more weight on equipment, Claude favors productive lookouts and DeepSeek looks for interceptions. A wounded bot can break off for a health kit.
+
+A bot can pause on a newly discovered balcony even before its first kill there. It looks down at visible approaches, shifts attention between sectors and moves on if nobody appears. Previously observed traffic helps it decide where to look. The server needs write access to save what the bots learn between sessions.
 
 ### What survives a restart
 

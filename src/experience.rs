@@ -79,6 +79,17 @@ fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+/// HLDM weapon bits: real guns are 1<<2..=1<<11 (crowbar 1<<1 and the suit
+/// bit 31 never fire; the Gauss gun is GAUSS_WBIT).
+const GUN_BITS: u32 = 0b1111_1111_1100;
+
+/// Shared ranged+loaded gate for camping (goal selection and overlook
+/// aiming): melee-only bots or a Gauss with no cells must rotate and fetch.
+pub(crate) fn camp_ready(me: &Player) -> bool {
+    let guns = me.weapons & GUN_BITS;
+    guns != 0 && !(guns == 1 << GAUSS_WBIT && me.ammo[GAUSS_AMMO_SLOT] <= 0)
+}
+
 #[derive(Clone, Debug, Default)]
 struct Cell {
     /// Representative grounded bot position for this cell.
@@ -365,11 +376,9 @@ impl Experience {
 
         // Rank by the raw score; the clamp applies only to what we return,
         // so ties at 120 stay deterministic.
-        // Camping needs a ranged weapon and ammo for it: dry or melee-only
-        // bots must rotate and fetch, never hold a perch.
-        let ranged = me.weapons & !1 != 0; // anything besides the crowbar
-        let dry_gauss = me.weapons == 1 << GAUSS_WBIT && me.ammo[GAUSS_AMMO_SLOT] <= 0;
-        if !ranged || dry_gauss {
+        // Camping needs a ranged weapon with ammo: melee-only or dry bots
+        // must rotate and fetch, never hold a perch.
+        if !camp_ready(me) {
             return None;
         }
         let mut best: Option<(Vec3, f32, f32)> = None;
@@ -469,6 +478,88 @@ impl Experience {
             }
         }
         best.map(|(_, p)| p)
+    }
+
+    /// Watch points for the current perch: two visible chest-height world
+    /// targets on the lower walkable approaches around it (duplicate for a
+    /// single sector). Learned sighting sectors rank first (same height
+    /// allowed, it is known traffic); the rest comes from a bounded fan of
+    /// shallow downward sight rays, so nothing is ever aimed at hidden or
+    /// unwalkable ground.
+    pub(crate) fn overlook(&self, me: &Player, geo: &impl Geometry) -> Option<[Vec3; 2]> {
+        if !camp_ready(me) || !finite(me.eye) {
+            return None;
+        }
+        // Chest height: aim points are bodies on the ground, not the floor.
+        const CHEST: f32 = 40.0;
+        // Historically observed traffic sector: the human-like first guess,
+        // watching where enemies actually pass. Same height is fine here.
+        let learned = self
+            .watch_target(me.pos)
+            .filter(|p| finite(*p) && geo.trace(me.eye, *p + Vec3::Z * CHEST).fraction >= 1.0);
+        // Bounded fan: 8 headings around facing, one fixed shallow (~18°)
+        // depression so rays clear balcony edges, aimed at approach ground
+        // well below the perch at medium/long range.
+        const RAYS: usize = 8;
+        const LEN: f32 = 1408.0;
+        const PITCH_DOWN: f32 = 0.32;
+        let (sin, cos) = (me.yaw + 90.0).to_radians().sin_cos();
+        let fwd = Vec3::new(cos, sin, 0.0);
+        let right = Vec3::new(-sin, cos, 0.0);
+        let aim = |dir: Vec3| -> Option<(Vec3, f32)> {
+            if dir == Vec3::ZERO || !finite(dir) {
+                return None;
+            }
+            let t = geo.trace(me.eye, me.eye + dir * LEN);
+            // Real hit on walkable ground well below the perch (GoldSrc
+            // floor sits a full hull height under me.pos), at medium+ range.
+            if t.start_solid
+                || t.all_solid
+                || t.fraction >= 1.0
+                || t.end.z > me.pos.z - 72.0
+                || t.normal.z < 0.7
+                || !finite(t.end)
+                || (t.end - me.pos).truncate().length() < 160.0
+                || geo.hazardous(t.end)
+            {
+                return None;
+            }
+            // Hull at chest height: the ground point itself is always solid.
+            let hull = geo.hull(t.end + Vec3::Z * 37.0, t.end + Vec3::Z * 37.0, false);
+            if hull.start_solid || hull.all_solid {
+                return None;
+            }
+            let aim_point = t.end + Vec3::Z * CHEST;
+            if !finite(aim_point) || geo.trace(me.eye, aim_point).fraction < 1.0 {
+                return None; // hidden behind a lip: never aimed at
+            }
+            // Prefer medium/long range over the ledge right below us.
+            let dist = me.pos.distance(t.end);
+            Some((aim_point, 1.0 - (dist - 768.0).abs() / 1024.0))
+        };
+        let mut hits = [(Vec3::ZERO, f32::MIN); RAYS];
+        let mut count = 0usize;
+        for k in 0..RAYS {
+            let ang = (k as f32) * std::f32::consts::TAU / RAYS as f32;
+            let (s, c) = ang.sin_cos();
+            if let Some(hit) = aim(fwd * c + right * s - Vec3::Z * PITCH_DOWN) {
+                hits[count] = hit;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return learned.map(|p| [p, p]);
+        }
+        // Best ray in a sector >45° away from `ref_dir` (dot of headings).
+        let hits = &hits[..count];
+        let primary =
+            learned.unwrap_or_else(|| hits.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0);
+        let dir = (primary - me.pos).truncate().normalize_or_zero();
+        let second = hits
+            .iter()
+            .filter(|(p, _)| dir.dot((*p - me.pos).truncate().normalize_or_zero()) < 0.70)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        Some([primary, second.map_or(primary, |hit| hit.0)])
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -791,7 +882,8 @@ mod tests {
             health: 100.0,
             armor: 0.0,
             alive: true,
-            weapons: 1 << GAUSS_WBIT,
+            // Crowbar + Gauss + suit: realistic HLDM loadout bits.
+            weapons: (1 << 1) | (1 << GAUSS_WBIT) | (1 << 31),
             ammo: {
                 let mut a = [0; 32];
                 a[GAUSS_AMMO_SLOT] = 50;
@@ -1032,17 +1124,18 @@ mod tests {
         let mut x = Experience::default();
         let spot = Vec3::new(0.0, 0.0, 0.0);
         x.kill(spot);
-        // Gauss only, no ammo: rotate and fetch, do not hold the perch.
+        // Gauss + crowbar + suit, no gauss ammo: rotate and fetch, do not
+        // hold the perch.
         let mut dry = me(spot);
         dry.ammo[GAUSS_AMMO_SLOT] = 0;
         assert!(x.best(&dry, &profile(5), &[], &OpenGeo).is_none());
-        // Crowbar only: no ranged weapon, no camping.
+        // Crowbar (+ suit) only: no ranged weapon, no camping.
         let mut melee = me(spot);
-        melee.weapons = 1;
+        melee.weapons = (1 << 1) | (1 << 31);
         assert!(x.best(&melee, &profile(5), &[], &OpenGeo).is_none());
-        // Backup gun alongside a dry gauss still allows camping.
+        // Backup pistol (1<<2) alongside a dry gauss still allows camping.
         let mut backup = me(spot);
-        backup.weapons = (1 << GAUSS_WBIT) | 2;
+        backup.weapons = (1 << 1) | (1 << 2) | (1 << GAUSS_WBIT) | (1 << 31);
         backup.ammo[GAUSS_AMMO_SLOT] = 0;
         assert!(x.best(&backup, &profile(5), &[], &OpenGeo).is_some());
     }
@@ -1328,5 +1421,177 @@ mod tests {
         x.kill(open);
         let (pos, _) = x.best(&me(spot), &profile(5), &[], &solid).unwrap();
         assert_eq!(pos, open);
+    }
+
+    /// Floor plane at z=-36 (GoldSrc floor under a hull-centered me.pos),
+    /// plus an optional full wall at x=1700. Hull is solid when the origin
+    /// sits less than a hull height (36) above the floor.
+    struct Floor {
+        wall: bool,
+    }
+    impl Geometry for Floor {
+        fn trace(&self, from: Vec3, to: Vec3) -> crate::world::Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _d: bool) -> crate::world::Trace {
+            if from.z < 0.0 {
+                return crate::world::Trace {
+                    fraction: 0.0,
+                    end: from,
+                    start_solid: true,
+                    all_solid: true,
+                    ..Default::default()
+                };
+            }
+            let hit_z = from.z > -36.0 && to.z < -36.0;
+            let f = if hit_z {
+                (from.z + 36.0) / (from.z - to.z)
+            } else {
+                1.0
+            };
+            let hit_wall =
+                self.wall && ((from.x < 1700.0) != (to.x < 1700.0)) && (to.x - from.x).abs() > 1e-4;
+            let fw = if hit_wall {
+                (1700.0 - from.x) / (to.x - from.x)
+            } else {
+                1.0
+            };
+            if fw < f {
+                crate::world::Trace {
+                    fraction: fw,
+                    end: from + (to - from) * fw,
+                    normal: Vec3::X * -1.0,
+                    hit: 1,
+                    ..Default::default()
+                }
+            } else if f < 1.0 {
+                crate::world::Trace {
+                    fraction: f,
+                    end: from + (to - from) * f,
+                    normal: Vec3::Z,
+                    hit: 0,
+                    ..Default::default()
+                }
+            } else {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 1.0,
+                    ..Default::default()
+                }
+            }
+        }
+        fn hazardous(&self, _p: Vec3) -> bool {
+            false
+        }
+    }
+
+    /// Record a fast corridor sighting so `traffic >= 1` at the origin cell.
+    fn corridor(x: &mut Experience, origin: Vec3, a: Vec3, b: Vec3) {
+        x.sight(origin, a, 1.0);
+        x.sight(origin, b, 4.0); // moved > ENCOUNTER_MOVE in < PREV_KEEP_S: fast
+    }
+
+    #[test]
+    fn overlook_same_height_only_learned_sector_no_flat_floor() {
+        let mut x = Experience::default();
+        let here = Vec3::ZERO;
+        let enemy = Vec3::new(2000.0, 0.0, -36.0);
+        corridor(&mut x, here, Vec3::new(600.0, 0.0, -36.0), enemy);
+        // Flat open floor at our own height: no ray target qualifies.
+        let [a, b] = x.overlook(&me(here), &Floor { wall: false }).unwrap();
+        assert_eq!(a, enemy, "learned sector, same height allowed");
+        assert_eq!(b, enemy, "duplicate when nothing else qualifies");
+    }
+
+    #[test]
+    fn overlook_from_balcony_returns_separated_lower_targets() {
+        let x = Experience::default();
+        let perch = Vec3::new(0.0, 0.0, 192.0);
+        let [a, b] = x
+            .overlook(&me(perch), &Floor { wall: false })
+            .expect("balcony above open ground has approach targets");
+        // Chest-height aim points over the floor at z=-36.
+        assert_eq!(a.z, 4.0);
+        assert_eq!(b.z, 4.0);
+        let sep = (a - perch)
+            .truncate()
+            .normalize_or_zero()
+            .dot((b - perch).truncate().normalize_or_zero());
+        assert!(
+            sep < std::f32::consts::FRAC_1_SQRT_2,
+            "directions must be separated, got dot {sep}"
+        );
+    }
+
+    #[test]
+    fn overlook_hidden_learned_sector_falls_back_to_rays() {
+        let mut x = Experience::default();
+        let perch = Vec3::new(0.0, 0.0, 192.0);
+        let enemy = Vec3::new(2000.0, 0.0, -36.0); // behind the wall
+        corridor(&mut x, perch, Vec3::new(400.0, 0.0, -36.0), enemy);
+        let [a, b] = x.overlook(&me(perch), &Floor { wall: true }).unwrap();
+        assert_ne!(a, enemy, "hidden sector is never returned");
+        assert_ne!(b, enemy);
+        assert_eq!(a.z, 4.0);
+    }
+
+    #[test]
+    fn overlook_requires_ranged_weapon_with_ammo() {
+        let mut x = Experience::default();
+        let here = Vec3::ZERO;
+        corridor(
+            &mut x,
+            here,
+            Vec3::new(600.0, 0.0, -36.0),
+            Vec3::new(2000.0, 0.0, -36.0),
+        );
+        // Crowbar (+ suit) only: no ranged gun at all.
+        let mut crowbar = me(here);
+        crowbar.weapons = (1 << 1) | (1 << 31);
+        assert!(x.overlook(&crowbar, &Floor { wall: false }).is_none());
+        // Dry Gauss with crowbar+suit still counts as dry.
+        let mut dry = me(here);
+        dry.weapons = (1 << 1) | (1 << GAUSS_WBIT) | (1 << 31);
+        dry.ammo[GAUSS_AMMO_SLOT] = 0;
+        assert!(x.overlook(&dry, &Floor { wall: false }).is_none());
+        // A backup pistol (bit 1<<2) keeps the bot camp-capable.
+        let mut pistol = dry;
+        pistol.weapons |= 1 << 2;
+        assert!(x.overlook(&pistol, &Floor { wall: false }).is_some());
+    }
+
+    #[test]
+    fn overlook_rejects_steep_slopes_and_misses() {
+        struct Steep;
+        impl Geometry for Steep {
+            fn trace(&self, _f: Vec3, to: Vec3) -> crate::world::Trace {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 0.5,
+                    normal: Vec3::new(0.7, 0.0, 0.5), // too steep to stand
+                    ..Default::default()
+                }
+            }
+            fn hull(&self, _f: Vec3, to: Vec3, _d: bool) -> crate::world::Trace {
+                crate::world::Trace {
+                    end: to,
+                    fraction: 1.0,
+                    ..Default::default()
+                }
+            }
+            fn hazardous(&self, _p: Vec3) -> bool {
+                false
+            }
+        }
+        let x = Experience::default();
+        assert!(
+            x.overlook(&me(Vec3::new(0.0, 0.0, 192.0)), &Steep)
+                .is_none()
+        );
+        // Skybox: rays never terminate on world geometry.
+        assert!(
+            x.overlook(&me(Vec3::new(0.0, 0.0, 192.0)), &OpenGeo)
+                .is_none()
+        );
     }
 }

@@ -1421,3 +1421,225 @@ fn patrols_beyond_local_region_but_grabs_nearby_urgent_health() {
         "paces the home region instead of roaming outward, widest {widest_from_kit}"
     );
 }
+// ---------------------------------------------------------------------------
+// Synthetic balcony: geometric overlook discovery with empty history. GoldSrc
+// hull conventions: pos is hull center, ground sits 36 below pos, eye +28.
+// The deck is the strip x∈[0,400], |y|≤400 (pos level z=0, deck floor -36);
+// a lower floor (pos level -192) lies beyond the front edge and is only
+// reachable by downward traces.
+// ---------------------------------------------------------------------------
+
+const DECK_FLOOR: f32 = -36.0;
+const LOWER_FLOOR: f32 = -192.0;
+const EYE_UP: f32 = 28.0;
+
+fn on_deck(x: f32, y: f32) -> bool {
+    (0.0..=400.0).contains(&x) && y.abs() <= 400.0
+}
+
+struct Balcony;
+
+impl Geometry for Balcony {
+    fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+        self.hull(from, to, false)
+    }
+    fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+        let mut best: Option<(f32, Vec3)> = None;
+        // Deck front face: the x=400 plane up to the deck walk surface.
+        if (from.x < 400.0) != (to.x < 400.0) {
+            let f = (400.0 - from.x) / (to.x - from.x);
+            let z = from.z + (to.z - from.z) * f;
+            if z < DECK_FLOOR {
+                best = Some((f, Vec3::X));
+            }
+        }
+        // Floors: deck slab under the platform strip, lower ground elsewhere.
+        for floor_z in [DECK_FLOOR, LOWER_FLOOR] {
+            if from.z > floor_z && to.z < floor_z {
+                let f = (from.z - floor_z) / (from.z - to.z);
+                let p = from.lerp(to, f);
+                if on_deck(p.x, p.y) == (floor_z == DECK_FLOOR) && best.is_none_or(|(bf, _)| f < bf)
+                {
+                    best = Some((f, Vec3::Z));
+                }
+            }
+        }
+        match best {
+            Some((f, normal)) => Trace {
+                fraction: f,
+                end: from + (to - from) * f,
+                normal,
+                start_solid: false,
+                all_solid: false,
+                hit: 0,
+            },
+            None => Trace {
+                fraction: 1.0,
+                end: to,
+                normal: Vec3::ZERO,
+                start_solid: false,
+                all_solid: false,
+                hit: -1,
+            },
+        }
+    }
+    fn hazardous(&self, _point: Vec3) -> bool {
+        false
+    }
+}
+
+/// Like `run`, but on the balcony world.
+fn run_balcony(
+    brain: &mut Brain,
+    me: &mut Player,
+    players: &[Player],
+    now: &mut f32,
+    frames: usize,
+) -> Action {
+    let mut a = Action::default();
+    for _ in 0..frames {
+        a = brain.tick(
+            me,
+            players,
+            &[],
+            &profile(),
+            &mut Graph::default(),
+            *now,
+            STEP,
+            &Balcony,
+        );
+        let y = a.angles.y.to_radians();
+        let fwd = Vec3::new(y.cos(), y.sin(), 0.0);
+        let right = Vec3::new(y.sin(), -y.cos(), 0.0);
+        let wish = (fwd * a.forward + right * a.side).clamp_length_max(MAX_SPEED);
+        me.pos += wish * STEP;
+        me.eye = me.pos + Vec3::Z * EYE_UP;
+        me.yaw = a.angles.y;
+        me.pitch = a.angles.x;
+        *now += STEP;
+    }
+    a
+}
+
+/// Healthy, armored gauss carrier on the balcony overlooking the lower floor.
+fn perch_bot() -> Player {
+    let mut bot = me(0, Vec3::new(360.0, 0.0, 0.0));
+    bot.eye = bot.pos + Vec3::Z * EYE_UP;
+    bot.health = 100.0;
+    bot.armor = 100.0;
+    bot.weapons = (1 << 2) | (1 << W_GAUSS);
+    bot.active = W_GAUSS as u8;
+    bot.clip = -1; // gauss has no magazine
+    bot.ammo[W_GAUSS as usize] = 50;
+    bot
+}
+
+fn span(vals: impl Iterator<Item = f32>) -> f32 {
+    let (lo, hi) = vals.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    hi - lo
+}
+
+#[test]
+fn balcony_holds_watching_below_then_leaves_when_empty() {
+    let mut brain = Brain::default();
+    let mut now = SIM_START;
+    let mut bot = perch_bot();
+    let perch = bot.pos;
+
+    // 18 s ceiling: hold and departure must both happen inside it, but the
+    // exact moments are the brain's business.
+    let mut frames: Vec<(Vec3, f32, f32)> = Vec::with_capacity(1200);
+    for _ in 0..1200 {
+        let a = run_balcony(&mut brain, &mut bot, &[], &mut now, 1);
+        frames.push((bot.pos, a.angles.x, a.angles.y));
+    }
+
+    let still: Vec<bool> = frames.iter().map(|f| f.0.distance(perch) < 40.0).collect();
+    let hold_frames = (2.0 / STEP) as usize;
+    let mut hold: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < still.len() {
+        if !still[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < still.len() && still[j] {
+            j += 1;
+        }
+        if j - i >= hold_frames {
+            hold = Some((i, j));
+            break;
+        }
+        i = j;
+    }
+    let (hs, he) = hold.expect("never stood still on the balcony overlooking the lower floor");
+
+    // While holding: looks down at the lower floor, the view keeps moving,
+    // and the yaw sweeps into the open sector beyond the deck edge (+x).
+    let win = &frames[hs..he];
+    assert!(
+        win.iter().any(|f| f.1 > 8.0),
+        "held without ever looking down, max pitch {:?}",
+        win.iter().map(|f| f.1).fold(f32::MIN, f32::max)
+    );
+    assert!(
+        span(win.iter().map(|f| f.1)) + span(win.iter().map(|f| f.2)) > 10.0,
+        "view frozen during the hold"
+    );
+    assert!(
+        win.iter().any(|f| angle_diff(f.2, 0.0).abs() < 90.0),
+        "never faced the open lower floor while holding"
+    );
+
+    // Empty watch: the bot must eventually depart the perch.
+    assert!(
+        frames[he..].iter().any(|f| f.0.distance(perch) > 150.0),
+        "never departed the empty perch"
+    );
+}
+
+#[test]
+fn visible_foe_breaks_balcony_hold() {
+    let mut brain = Brain::default();
+    let mut now = SIM_START;
+    let mut bot = perch_bot();
+    let perch = bot.pos;
+    // On the lower floor; its chest (pos+40) clears the deck edge on the
+    // eye→chest sight line.
+    let mut foe = enemy(1, Vec3::new(1000.0, 0.0, LOWER_FLOOR + 36.0));
+    foe.eye = foe.pos + Vec3::Z * EYE_UP;
+
+    let mut players: Vec<Player> = Vec::new();
+    let mut still = 0usize;
+    let mut aimed_or_fired = false;
+    let mut moved_off = false;
+    for _ in 0..1600 {
+        let a = run_balcony(&mut brain, &mut bot, &players, &mut now, 1);
+        if players.is_empty() {
+            still = if bot.pos.distance(perch) < 40.0 {
+                still + 1
+            } else {
+                0
+            };
+            if still >= (1.5 / STEP) as usize {
+                let yaw = bot.yaw.to_radians();
+                foe.pos =
+                    perch + Vec3::new(640.0 * yaw.cos(), 640.0 * yaw.sin(), LOWER_FLOOR + 36.0);
+                foe.eye = foe.pos + Vec3::Z * EYE_UP;
+                assert_eq!(Balcony.trace(bot.eye, foe.eye).fraction, 1.0);
+                players = vec![foe];
+            }
+        } else {
+            let bearing = yaw_to(bot.pos, foe.pos);
+            aimed_or_fired |=
+                brain.visible.is_some() && angle_diff(a.angles.y, bearing).abs() < 30.0;
+            moved_off |= bot.pos.distance(perch) > 60.0;
+            if aimed_or_fired && moved_off {
+                break;
+            }
+        }
+    }
+    assert!(aimed_or_fired, "visible foe never drew aim or fire");
+    assert!(moved_off, "hold persisted despite a visible foe");
+}
