@@ -1,0 +1,16 @@
+//! ParaVibe: Metamod cdylib bot for HL1DM. Modules are wired here; unsafe lives
+//! only in `plugin` and `engine`.
+
+mod brain;
+mod combat;
+mod config;
+mod dialogue;
+mod engine;
+mod gauss;
+mod movement;
+mod navigation;
+mod perception;
+mod plugin;
+mod server;
+mod strategy;
+mod world;

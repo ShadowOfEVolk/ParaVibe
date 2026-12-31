@@ -1,0 +1,1166 @@
+//! Game lifecycle and population management for ParaVibe bots.
+//!
+//! Entry points are the safe module-level functions the plugin calls. All
+//! state lives in a `thread_local!` `RefCell`; callbacks that reenter while
+//! the state is borrowed (the engine calls back into the plugin during
+//! `drive`/`say`/`kick`) push events onto a pending queue that the next
+//! `frame()` drains, so no death/inventory event is lost.
+
+use crate::brain::Brain;
+use crate::config::Config;
+use crate::dialogue::{Chat, Event, Speaker};
+use crate::engine;
+use crate::navigation::Graph;
+use crate::world::{Action, Item, Player, Profile};
+use glam::Vec3;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+/// Seconds after death before the bot starts pressing fire to respawn.
+const RESPAWN_DELAY: f32 = 2.0;
+/// The respawn attack tap alternates attack/release on this period.
+const RESPAWN_TAP: f32 = 0.25;
+/// Seconds between bot joins when the population needs to grow.
+const JOIN_INTERVAL: f32 = 1.0;
+/// Seconds between debug dumps while debug mode is on.
+const DEBUG_INTERVAL: f32 = 1.0;
+/// Hearing radius in units; sounds beyond this stay local to other players.
+const HEAR_RADIUS: f32 = 768.0;
+/// Frame-time spikes (loading hitches) skip the brain tick entirely.
+const MAX_DT: f32 = 0.5;
+/// Bots join when exactly this many humans are online.
+const HUMANS_FOR_BOTS: usize = 1;
+/// HLDM `IN_ATTACK` button bit.
+const IN_ATTACK: u16 = 1 << 0;
+
+const LOG_PREFIX: &str = "[paravibe] ";
+
+struct Bot {
+    slot: i32,
+    userid: i32,
+    /// Index into `Config::profiles`.
+    profile: usize,
+    brain: Brain,
+    /// `Some(when)` while dead; respawn happens by tapping fire in-place.
+    respawn_at: Option<f32>,
+    /// Last drive output (forward, side, buttons) for the debug dump.
+    last_action: (f32, f32, u16),
+    /// Health at the previous tick, to detect damage taken.
+    last_health: f32,
+    kills: u32,
+    deaths: u32,
+}
+
+impl Bot {
+    fn alive(&self) -> bool {
+        self.respawn_at.is_none()
+    }
+}
+
+/// What the population controller wants this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pop {
+    Add,
+    Hold,
+    Kick,
+}
+
+/// Events that arrived while the state was borrowed (reentrant callbacks).
+enum Ev {
+    Command {
+        name: String,
+    },
+    Death {
+        killer: i32,
+        victim: i32,
+        weapon: String,
+    },
+    Pickup {
+        slot: i32,
+        weapon: String,
+    },
+    Sound {
+        slot: i32,
+        pos: Vec3,
+        volume: f32,
+    },
+    Hear {
+        slot: i32,
+        text: String,
+    },
+    Disconnect {
+        slot: i32,
+    },
+}
+
+struct Server {
+    config: Config,
+    config_dir: PathBuf,
+    /// `None` if personalities failed to load; chat is then disabled.
+    chat: Option<Chat>,
+    graph: Graph,
+    bots: Vec<Bot>,
+    map: String,
+    /// SplitMix64 state seeded from the config seed.
+    rng: u64,
+    /// Cached `engine::items()` scan (whole-map scan + allocation), at most
+    /// 4x per second and only while bots exist; dropped on map change.
+    items_cache: Option<(Vec<Item>, f32)>,
+    next_join: f32,
+    next_debug: f32,
+    debug: bool,
+    last_now: Option<f32>,
+}
+
+impl Server {
+    fn rand(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Humans exclude fake clients and FL_PROXY spectators (but foreign
+    /// fake/proxy clients still occupy slots, which `bot_capacity` counts).
+    fn humans(players: &[Player]) -> usize {
+        players.iter().filter(|p| !p.fake && !p.proxy).count()
+    }
+
+    /// Total bots still allowed: `max_clients` minus the reserve minus every
+    /// client we do not own (humans, foreign fake/proxy). Our own bots are
+    /// not subtracted: they were admitted through this budget already, and
+    /// corpses awaiting respawn still occupy their slot for us. Humans are
+    /// also subtracted here because the live slot budget must hold, e.g.
+    /// 4 slots with reserve 1 and 1 human leaves room for exactly 2 bots.
+    /// `max_clients` is passed in so this stays a pure, unit-testable rule.
+    fn bot_capacity(&self, players: &[Player], max_clients: usize) -> usize {
+        let foreign = players.iter().filter(|p| !self.owned(p.slot)).count();
+        max_clients
+            .saturating_sub(self.config.reserve_slots)
+            .saturating_sub(foreign)
+    }
+
+    fn owned(&self, slot: i32) -> bool {
+        self.bots.iter().any(|b| b.slot == slot)
+    }
+
+    /// Pure population rule: bots exist only while exactly one human is
+    /// online, never exceeding the smaller of the target and the capacity.
+    fn population_decision(&self, humans: usize, players: &[Player]) -> Pop {
+        Pop::decide(
+            humans,
+            self.bots.len(),
+            self.config.bot_count,
+            self.bot_capacity(players, engine::max_clients().max(0) as usize),
+        )
+    }
+
+    fn chat_enabled(&self) -> bool {
+        self.config.chat_enabled && self.chat.is_some()
+    }
+
+    fn speakers(&self) -> Vec<Speaker> {
+        // Only slots still held by the same client (userid match): a stale
+        // entry must never let chat speak through a foreign client.
+        let players = engine::players();
+        self.bots
+            .iter()
+            .filter(|b| {
+                players
+                    .iter()
+                    .any(|p| p.slot == b.slot && p.userid == b.userid)
+            })
+            .map(|b| Speaker {
+                slot: b.slot,
+                profile: b.profile,
+            })
+            .collect()
+    }
+
+    fn log(&self, text: &str) {
+        engine::print(&format!("{LOG_PREFIX}{text}"));
+    }
+
+    /// Random profile index not held by any bot entry (dead bots still hold
+    /// theirs until they respawn in place); reuse randomly only when all are
+    /// taken.
+    fn pick_profile(&mut self) -> usize {
+        let n = self.config.profiles.len();
+        if n == 0 {
+            return 0;
+        }
+        let free: Vec<usize> = (0..n)
+            .filter(|i| !self.bots.iter().any(|b| b.profile == *i))
+            .collect();
+        let pool: Vec<usize> = if free.is_empty() {
+            (0..n).collect()
+        } else {
+            free
+        };
+        pool[(self.rand() as usize) % pool.len()]
+    }
+
+    /// Spawn one bot now if a slot is available. Returns whether it joined.
+    fn add_bot(&mut self, now: f32) -> bool {
+        if (engine::players().len() as i32) >= engine::max_clients() {
+            return false;
+        }
+        let profile_idx = self.pick_profile();
+        // Clone because engine::spawn reenters the game DLL.
+        let profile = self.config.profiles[profile_idx].clone();
+        let Some((slot, userid)) = engine::spawn(&profile) else {
+            return false;
+        };
+        self.bots.push(Bot {
+            slot,
+            userid,
+            profile: profile_idx,
+            brain: Brain::default(),
+            respawn_at: None,
+            last_action: (0.0, 0.0, 0),
+            last_health: 100.0,
+            kills: 0,
+            deaths: 0,
+        });
+        let name = engine::name(slot);
+        self.log(&format!("bot added: {name} (slot {slot})"));
+        if self.chat_enabled() {
+            let sp = Speaker {
+                slot,
+                profile: profile_idx,
+            };
+            self.chat.as_mut().expect("checked by chat_enabled").event(
+                now,
+                sp,
+                Event::Join,
+                "",
+                "",
+            );
+        }
+        true
+    }
+
+    /// Kick an owned bot immediately and drop all of its state. Used only
+    /// for population changes and shutdown, never for respawn.
+    fn kick_bot(&mut self, slot: i32) {
+        let Some(pos) = self.bots.iter().position(|b| b.slot == slot) else {
+            return;
+        };
+        let mut bot = self.bots.remove(pos);
+        engine::kick(bot.userid);
+        bot.brain.forget(slot);
+        self.graph.forget(slot);
+        self.forget_in_all_brains(slot);
+        if let Some(chat) = self.chat.as_mut() {
+            chat.disconnect(slot);
+        }
+    }
+
+    /// Every surviving brain and the nav graph stops tracking this slot.
+    fn forget_in_all_brains(&mut self, slot: i32) {
+        for b in &mut self.bots {
+            b.brain.forget(slot);
+        }
+        self.graph.forget(slot);
+    }
+
+    fn clear_bots(&mut self) {
+        let slots: Vec<i32> = self.bots.iter().map(|b| b.slot).collect();
+        for slot in slots {
+            self.kick_bot(slot);
+        }
+    }
+
+    /// Grow toward the target at one bot per second while exactly one human
+    /// is online; kick owned bots immediately when humans are gone/too many,
+    /// and trim exactly the excess when capacity shrank under our feet (a
+    /// foreign fake squeezing into the reserve).
+    fn manage_population(&mut self, now: f32, players: &[Player]) {
+        if Self::humans(players) != HUMANS_FOR_BOTS {
+            if !self.bots.is_empty() {
+                self.log("population changed: kicking bots");
+                self.clear_bots();
+            }
+            return;
+        }
+        let max_clients = engine::max_clients().max(0) as usize;
+        let allowed = self
+            .config
+            .bot_count
+            .min(self.bot_capacity(players, max_clients));
+        if self.bots.len() < allowed {
+            if now >= self.next_join {
+                // Whether the spawn succeeds or the server is full,
+                // retry at most once per second.
+                self.add_bot(now);
+                self.next_join = now + JOIN_INTERVAL;
+            }
+        } else if self.bots.len() > allowed {
+            let excess = self.bots.len() - allowed;
+            self.log(&format!("capacity shrank: trimming {excess} bot(s)"));
+            for _ in 0..excess {
+                let Some(bot) = self.bots.iter().max_by_key(|b| b.slot) else {
+                    break;
+                };
+                let slot = bot.slot;
+                self.kick_bot(slot);
+            }
+        }
+    }
+
+    /// Nav graph persists per map, under a sanitized file name.
+    fn nav_file(&self, map: &str) -> PathBuf {
+        nav_path(&self.config_dir, map)
+    }
+
+    fn save_nav_to(&self, path: &Path) -> std::io::Result<()> {
+        // First save on a fresh install: the nav directory may not exist yet.
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        self.graph.save(path)
+    }
+
+    fn save_graph(&mut self) {
+        if self.graph.len() == 0 {
+            return;
+        }
+        let path = self.nav_file(&self.map);
+        if let Err(e) = self.save_nav_to(&path) {
+            self.log(&format!("nav save failed: {e}"));
+        }
+    }
+
+    fn player_pos(&self, slot: i32) -> Option<Vec3> {
+        engine::players()
+            .iter()
+            .find(|p| p.slot == slot)
+            .map(|p| p.pos)
+    }
+
+    fn bot_mut(&mut self, slot: i32) -> Option<&mut Bot> {
+        self.bots.iter_mut().find(|b| b.slot == slot)
+    }
+
+    fn on_disconnect(&mut self, slot: i32) {
+        if let Some(pos) = self.bots.iter().position(|b| b.slot == slot) {
+            let mut bot = self.bots.remove(pos);
+            bot.brain.forget(slot);
+            self.forget_in_all_brains(slot);
+            if let Some(chat) = self.chat.as_mut() {
+                chat.disconnect(slot);
+            }
+            let _ = bot;
+        } else {
+            // A human or foreign client left; stop tracking its slot.
+            self.forget_in_all_brains(slot);
+            if let Some(chat) = self.chat.as_mut() {
+                chat.disconnect(slot);
+            }
+        }
+    }
+
+    fn on_hear(&mut self, slot: i32, text: &str, now: f32) {
+        // Our own bots' say echoes back through here; never refeed it.
+        if self.owned(slot) {
+            return;
+        }
+        // Build the online list before taking the chat borrow.
+        let online = self.speakers();
+        let Some(chat) = self.chat.as_mut() else {
+            return;
+        };
+        let name = engine::name(slot);
+        chat.hear(now, &name, text, &online);
+    }
+
+    fn on_death(&mut self, killer: i32, victim: i32, weapon: &str, now: f32) {
+        let suicide = killer == victim;
+        let victim_is_bot = self.bot_mut(victim).is_some();
+        let killer_is_bot = self.owned(killer);
+        if let Some(vb) = self.bot_mut(victim) {
+            vb.respawn_at = Some(now + RESPAWN_DELAY);
+            vb.deaths += 1;
+        }
+        if let Some(kb) = self.bot_mut(killer) {
+            kb.brain.confirm_hit(now);
+            if killer_is_bot && !suicide {
+                kb.kills += 1;
+            }
+        }
+        // The victim stops being a valid target everywhere, and the spot
+        // where somebody died stays dangerous in the nav graph.
+        self.forget_in_all_brains(victim);
+        if let Some(pos) = self.player_pos(victim) {
+            self.graph.danger(pos, 60.0, now);
+        }
+        let killer_name = engine::name(killer);
+        let victim_name = engine::name(victim);
+        // Killer bot always brags (never on suicide); victim bot mourns.
+        if killer_is_bot && !suicide {
+            let profile = self
+                .bots
+                .iter()
+                .find(|b| b.slot == killer)
+                .map(|b| b.profile);
+            if let Some(profile) = profile {
+                let sp = Speaker {
+                    slot: killer,
+                    profile,
+                };
+                self.say_chat_event(now, sp, Event::Kill, &victim_name, weapon);
+            }
+        }
+        if victim_is_bot {
+            let profile = self
+                .bots
+                .iter()
+                .find(|b| b.slot == victim)
+                .map(|b| b.profile);
+            if let Some(profile) = profile {
+                let sp = Speaker {
+                    slot: victim,
+                    profile,
+                };
+                self.say_chat_event(now, sp, Event::Death, &killer_name, weapon);
+            }
+        }
+    }
+
+    fn say_chat_event(&mut self, now: f32, bot: Speaker, event: Event, other: &str, weapon: &str) {
+        if !self.chat_enabled() {
+            return;
+        }
+        self.chat
+            .as_mut()
+            .expect("checked by chat_enabled")
+            .event(now, bot, event, other, weapon);
+    }
+
+    fn on_pickup(&mut self, slot: i32, weapon: &str, now: f32) {
+        let Some(bot) = self.bots.iter().find(|b| b.slot == slot) else {
+            return;
+        };
+        let sp = Speaker {
+            slot,
+            profile: bot.profile,
+        };
+        self.say_chat_event(now, sp, Event::Weapon, "", weapon);
+    }
+
+    /// Genuine sounds are local: only bots within hearing distance become
+    /// aware, never the whole roster.
+    fn on_sound(&mut self, slot: i32, pos: Vec3, _volume: f32, now: f32) {
+        let players = engine::players();
+        for i in 0..self.bots.len() {
+            let bot_slot = self.bots[i].slot;
+            if bot_slot == slot {
+                continue;
+            }
+            let Some(p) = players.iter().find(|p| p.slot == bot_slot) else {
+                continue;
+            };
+            if (p.pos - pos).length() > HEAR_RADIUS {
+                continue;
+            }
+            self.bots[i].brain.hear(pos, now);
+        }
+    }
+
+    fn run_command(&mut self, name: &str, now: f32) {
+        match name {
+            "pb_status" => {
+                let players = engine::players();
+                self.log(&format!(
+                    "status: map {} humans {} clients {}/{} bots {}/{} target reserve {} chat {}",
+                    self.map,
+                    Self::humans(&players),
+                    players.len(),
+                    engine::max_clients(),
+                    self.bots.len(),
+                    self.config.bot_count,
+                    self.config.reserve_slots,
+                    if self.chat_enabled() { "on" } else { "off" },
+                ));
+            }
+            "pb_list" => {
+                if self.bots.is_empty() {
+                    self.log("no bots");
+                }
+                for b in &self.bots {
+                    let state = if b.alive() { "alive" } else { "dead" };
+                    let name = engine::name(b.slot);
+                    self.log(&format!(
+                        "slot {} {} profile {} {state} k:{} d:{}",
+                        b.slot, name, self.config.profiles[b.profile].name, b.kills, b.deaths
+                    ));
+                }
+            }
+            "pb_add" => {
+                let players = engine::players();
+                match self.population_decision(Self::humans(&players), &players) {
+                    Pop::Add => {
+                        let ok = self.add_bot(now);
+                        self.log(if ok {
+                            "bot added"
+                        } else {
+                            "add failed (server full?)"
+                        });
+                    }
+                    Pop::Hold => self.log("bot count already at target"),
+                    Pop::Kick => {
+                        self.log("add refused: bots only run with exactly one human");
+                    }
+                }
+            }
+            "pb_kick" => {
+                let Some(bot) = self.bots.iter().max_by_key(|b| b.slot) else {
+                    self.log("no bots to kick");
+                    return;
+                };
+                let slot = bot.slot;
+                self.kick_bot(slot);
+                self.log("bot kicked");
+            }
+            "pb_reload" => {
+                // Transactional: load the config and a chat matching its new
+                // profile table first; swap only if both succeed, so profile
+                // indices never go stale and chat never mixes with the old
+                // roster.
+                match Config::load(&self.config_dir) {
+                    Ok(config) => {
+                        match Chat::load(&self.config_dir.join("personalities"), &config.profiles) {
+                            Ok(chat) => {
+                                self.config = config;
+                                self.chat = Some(chat);
+                                self.rng = if self.config.seed == 0 {
+                                    42
+                                } else {
+                                    self.config.seed
+                                };
+                                // Profile indices point into the old table;
+                                // drop bots rather than mix brains with a
+                                // new roster.
+                                self.clear_bots();
+                                self.log("config reloaded, bots rejoining");
+                            }
+                            Err(e) => self.log(&format!("config reload failed, keeping old: {e}")),
+                        }
+                    }
+                    Err(e) => self.log(&format!("config reload failed, keeping old: {e}")),
+                }
+            }
+            "pb_reloadchat" => {
+                match Chat::load(
+                    &self.config_dir.join("personalities"),
+                    &self.config.profiles,
+                ) {
+                    Ok(chat) => {
+                        self.chat = Some(chat);
+                        self.log("chat reloaded");
+                    }
+                    Err(e) => self.log(&format!("chat reload failed, keeping old: {e}")),
+                }
+            }
+            "pb_debug" => {
+                self.debug = !self.debug;
+                self.log(&format!("debug {}", if self.debug { "on" } else { "off" }));
+            }
+            "pb_nav_save" => {
+                let path = self.nav_file(&self.map);
+                match self.save_nav_to(&path) {
+                    Ok(()) => self.log(&format!("nav graph saved to {}", path.display())),
+                    Err(e) => self.log(&format!("nav save failed: {e}")),
+                }
+            }
+            "pb_nav_stats" => {
+                self.log(&format!("nav graph: {} nodes", self.graph.len()));
+            }
+            "pb_stats" => {
+                let (k, d) = self
+                    .bots
+                    .iter()
+                    .fold((0, 0), |(k, d), b| (k + b.kills, d + b.deaths));
+                self.log(&format!(
+                    "stats: bots {} kills {k} deaths {d}",
+                    self.bots.len()
+                ));
+                for b in &self.bots {
+                    self.log(&format!("  slot {} k:{} d:{}", b.slot, b.kills, b.deaths));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dump_debug(&mut self, now: f32, dt: f32) {
+        if !self.debug || now < self.next_debug {
+            return;
+        }
+        self.next_debug = now + DEBUG_INTERVAL;
+        self.log(&format!(
+            "debug: map {} bots {} graph {} dt {dt:.3} rng {:016x}",
+            self.map,
+            self.bots.len(),
+            self.graph.len(),
+            self.rng
+        ));
+        let players = engine::players();
+        for b in &self.bots {
+            let respawn = b
+                .respawn_at
+                .map_or("alive".into(), |t| format!("respawn {t:.2}"));
+            // Drive parameters plus live physics: shows why a bot is stuck
+            // (buttons pressed, no speed, wrong ground/water/ladder state).
+            let (vel, flags, max_speed): (f32, std::borrow::Cow<'_, str>, f32) = players
+                .iter()
+                .find(|p| p.slot == b.slot)
+                .map_or((0.0, "----".into(), 0.0), |p| {
+                    (
+                        p.velocity.length(),
+                        format!(
+                            "{}{}{}{}",
+                            if p.grounded { 'g' } else { '-' },
+                            if p.ducked { 'd' } else { '-' },
+                            if p.ladder { 'l' } else { '-' },
+                            if p.water > 0 { 'w' } else { '-' }
+                        )
+                        .into(),
+                        p.max_speed,
+                    )
+                });
+            self.log(&format!(
+                "  slot {} {} profile {} k:{} d:{} fwd {:.2} side {:.2} btn {:#06x} vel {vel:.0} flags {flags} max_speed {max_speed:.0}",
+                b.slot,
+                respawn,
+                self.config.profiles[b.profile].name,
+                b.kills,
+                b.deaths,
+                b.last_action.0,
+                b.last_action.1,
+                b.last_action.2,
+            ));
+        }
+    }
+
+    fn handle_event(&mut self, ev: Ev) {
+        let now = engine::time();
+        match ev {
+            Ev::Command { name } => self.run_command(&name, now),
+            Ev::Death {
+                killer,
+                victim,
+                weapon,
+            } => self.on_death(killer, victim, &weapon, now),
+            Ev::Pickup { slot, weapon } => self.on_pickup(slot, &weapon, now),
+            Ev::Sound { slot, pos, volume } => self.on_sound(slot, pos, volume, now),
+            Ev::Hear { slot, text } => self.on_hear(slot, &text, now),
+            Ev::Disconnect { slot } => self.on_disconnect(slot),
+        }
+    }
+}
+
+// --- thread-local state and reentrancy ---
+
+thread_local! {
+    static STATE: RefCell<Option<Server>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
+}
+
+fn config_dir() -> PathBuf {
+    PathBuf::from("valve/addons/paravibe/config")
+}
+
+/// Per-map nav file: `<map>.graph` under `nav/`, with every character that
+/// could escape the directory (separators, dots) folded to `_`.
+fn nav_path(config_dir: &Path, map: &str) -> PathBuf {
+    let safe: String = map
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // Folded names stay verbatim (no trimming): the underscore run itself is
+    // the marker of a folded traversal attempt. Only a name made entirely of
+    // foldable characters falls back to "map".
+    let name = if safe.chars().all(|c| c == '_') {
+        "map"
+    } else {
+        safe.as_str()
+    };
+    config_dir
+        .parent()
+        .map(|p| p.join("nav").join(format!("{name}.graph")))
+        .unwrap_or_else(|| PathBuf::from(format!("valve/addons/paravibe/nav/{name}.graph")))
+}
+
+fn queue(ev: Ev) {
+    PENDING.with(|q| q.borrow_mut().push(ev));
+}
+
+fn drain_pending() -> Vec<Ev> {
+    PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+/// Handle `ev` with the state if free; otherwise queue it for the next frame
+/// instead of losing it. Used by every callback that can reenter: the engine
+/// calls back into the plugin while we hold the borrow (during drive/say/
+/// kick), so `try_borrow_mut` must never fail loudly and the event must be
+/// built exactly once — owned strings move into the queue, never cloned.
+fn with_state_or_queue(ev: impl FnOnce() -> Ev) {
+    let queued = STATE.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return Some(ev());
+        };
+        match state.as_mut() {
+            Some(st) => {
+                st.handle_event(ev());
+                None
+            }
+            None => Some(ev()),
+        }
+    });
+    if let Some(ev) = queued {
+        queue(ev);
+    }
+}
+
+// --- plugin entry points ---
+
+pub fn init() {
+    let dir = config_dir();
+    let config = match Config::load(&dir) {
+        Ok(c) => c,
+        Err(e) => {
+            engine::print(&format!("{LOG_PREFIX}config load failed: {e}"));
+            return;
+        }
+    };
+    let chat = match Chat::load(&dir.join("personalities"), &config.profiles) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            engine::print(&format!("{LOG_PREFIX}chat load failed: {e}"));
+            None
+        }
+    };
+    let map = engine::map_name();
+    let graph = Graph::load(&nav_path(&dir, &map)).unwrap_or_default();
+    let mut rng = config.seed;
+    if rng == 0 {
+        rng = 42;
+    }
+    STATE.with(|cell| {
+        *cell.borrow_mut() = Some(Server {
+            config,
+            config_dir: dir,
+            chat,
+            graph,
+            bots: Vec::new(),
+            rng,
+            map: map.clone(),
+            items_cache: None,
+            next_join: 0.0,
+            next_debug: 0.0,
+            debug: false,
+            last_now: None,
+        });
+    });
+    engine::print(&format!("{LOG_PREFIX}initialized on {map}"));
+}
+
+pub fn frame() {
+    STATE.with(|cell| {
+        // Reentered while we are driving bots: borrow fails, nothing to do.
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = state.as_mut() else {
+            return;
+        };
+        run_frame(st);
+    });
+}
+
+fn run_frame(st: &mut Server) {
+    // 1. Events queued by reentrant callbacks during earlier frames.
+    for ev in drain_pending() {
+        st.handle_event(ev);
+    }
+
+    let now = engine::time();
+    // One players() snapshot per frame serves population, observation and
+    // the drive loop; items() is only fetched when a bot can use it.
+    let players = engine::players();
+    let any_alive = st.bots.iter().any(Bot::alive);
+
+    // 2. Population control. Map changes arrive as plugin init/shutdown
+    // (one server() lifetime per map), never polled here.
+    st.manage_population(now, &players);
+
+    // 3. Frame timing; spikes (loading hitches) skip brain work entirely.
+    let dt = st.last_now.map_or(0.0, |t| now - t);
+    st.last_now = Some(now);
+
+    // 4. Observe every live client (bots learn from human traffic too).
+    for p in &players {
+        if p.alive {
+            let geo = engine::World(p.slot);
+            st.graph.observe(p.slot, p.pos, p.grounded, now, &geo);
+        }
+    }
+
+    if dt <= 0.0 || dt > MAX_DT || st.bots.is_empty() {
+        return;
+    }
+
+    // 5. Drive every owned bot; non-owned slots are never touched. Dead
+    // bots are still driven (respawn taps), so items are only scanned when
+    // some brain can actually use them, at most 4x per second.
+    if any_alive {
+        let stale = st
+            .items_cache
+            .as_ref()
+            .is_none_or(|(_, at)| now - *at >= 0.25);
+        if stale {
+            st.items_cache = Some((engine::items(), now));
+        }
+    }
+    let items: &[Item] = st.items_cache.as_ref().map_or(&[], |(v, _)| v.as_slice());
+    let msec = ((dt * 1000.0).round() as i32).clamp(1, 100) as u8;
+    for i in 0..st.bots.len() {
+        // userid match: a stale slot reused by a foreign client must never
+        // give us control over someone else's bot.
+        let Some(me) = players
+            .iter()
+            .find(|p| p.slot == st.bots[i].slot && p.userid == st.bots[i].userid)
+        else {
+            continue;
+        };
+        if me.alive {
+            let slot = st.bots[i].slot;
+            // HLDM respawned the client on its own: clear the pending tap.
+            if st.bots[i].respawn_at.take().is_some() {
+                st.bots[i].last_health = me.health;
+            }
+            // Damage taken since the last tick marks the spot as dangerous.
+            if me.health < st.bots[i].last_health {
+                let damage = st.bots[i].last_health - me.health;
+                st.graph.danger(me.pos, damage, now);
+            }
+            st.bots[i].last_health = me.health;
+            let geo = engine::World(slot);
+            let profile: &Profile = &st.config.profiles[st.bots[i].profile];
+            let action =
+                st.bots[i]
+                    .brain
+                    .tick(me, &players, items, profile, &mut st.graph, now, dt, &geo);
+            st.bots[i].last_action = (action.forward, action.side, action.buttons);
+            engine::drive(slot, &action, msec);
+        } else if st.bots[i].respawn_at.is_some_and(|t| now >= t) {
+            // Respawn in place: tap fire (alternating attack/release) until
+            // HLDM respawns the client. Never kick or reconnect for this.
+            let attack = ((now / RESPAWN_TAP) as i64 & 1) == 0;
+            let action = Action {
+                angles: Vec3::new(me.pitch, me.yaw, 0.0),
+                buttons: if attack { IN_ATTACK } else { 0 },
+                ..Action::default()
+            };
+            st.bots[i].last_action = (0.0, 0.0, action.buttons);
+            engine::drive(st.bots[i].slot, &action, msec);
+        }
+    }
+
+    st.dump_debug(now, dt);
+
+    // 7. Chat: deliver queued bot lines through their own say.
+    if st.chat_enabled() && !st.bots.is_empty() {
+        let online = st.speakers();
+        let chat = st.chat.as_mut().expect("checked by chat_enabled");
+        while let Some((speaker, text)) = chat.tick(now, &online) {
+            if st.bots.iter().any(|b| b.slot == speaker.slot && b.alive()) {
+                engine::say(speaker.slot, &text);
+            }
+        }
+    }
+}
+
+pub fn shutdown() {
+    STATE.with(|cell| {
+        // Map-change callback; if we are still borrowed (drive in progress),
+        // skip instead of panicking — the engine tears the map down anyway.
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if let Some(st) = state.as_mut() {
+            st.clear_bots();
+            st.save_graph();
+        }
+        *state = None;
+    });
+}
+
+pub fn disconnect(slot: i32) {
+    with_state_or_queue(|| Ev::Disconnect { slot });
+}
+
+pub fn hear(slot: i32, text: &str) {
+    let text = text.to_string();
+    with_state_or_queue(move || Ev::Hear { slot, text });
+}
+
+pub fn death(killer: i32, victim: i32, weapon: &str) {
+    let weapon = weapon.to_string();
+    with_state_or_queue(move || Ev::Death {
+        killer,
+        victim,
+        weapon,
+    });
+}
+
+pub fn pickup(slot: i32, weapon: &str) {
+    let weapon = weapon.to_string();
+    with_state_or_queue(move || Ev::Pickup { slot, weapon });
+}
+
+pub fn sound(slot: i32, position: Vec3, volume: f32) {
+    with_state_or_queue(move || Ev::Sound {
+        slot,
+        pos: position,
+        volume,
+    });
+}
+
+pub fn command(name: &str) {
+    let name = name.to_string();
+    with_state_or_queue(move || Ev::Command { name });
+}
+
+// --- population controller (pure, unit-tested) ---
+
+impl Pop {
+    /// Pure rule shared by the frame loop and manual commands: bots exist
+    /// only while exactly one human is online, never exceeding the smaller
+    /// of the configured target and the capacity (reserve kept for foreign
+    /// clients).
+    pub fn decide(humans: usize, bots: usize, target: usize, capacity: usize) -> Pop {
+        if humans != HUMANS_FOR_BOTS {
+            return Pop::Kick;
+        }
+        if bots < target.min(capacity) {
+            Pop::Add
+        } else {
+            Pop::Hold
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bot, Pop, RESPAWN_DELAY, STATE, Server};
+    use crate::brain::Brain;
+    use crate::config::Config;
+    use crate::navigation::Graph;
+    use crate::world::Profile;
+    use std::path::PathBuf;
+
+    fn profile(i: usize) -> Profile {
+        Profile {
+            name: format!("p{i}"),
+            model: format!("m{i}"),
+            aim: 5,
+            aggression: 5,
+            senses: 5,
+            chat: 5,
+        }
+    }
+
+    fn bot(slot: i32, profile_idx: usize, dead: bool) -> Bot {
+        Bot {
+            slot,
+            userid: slot,
+            profile: profile_idx,
+            brain: Brain::default(),
+            respawn_at: if dead { Some(RESPAWN_DELAY) } else { None },
+            last_action: (0.0, 0.0, 0),
+            last_health: 100.0,
+            kills: 0,
+            deaths: 0,
+        }
+    }
+
+    fn server(profiles: usize, bot_count: usize, reserve: usize) -> Server {
+        Server {
+            config: Config {
+                profiles: (0..profiles).map(profile).collect(),
+                bot_count,
+                reserve_slots: reserve,
+                seed: 7,
+                chat_enabled: true,
+            },
+            config_dir: PathBuf::new(),
+            chat: None,
+            graph: Graph::default(),
+            bots: Vec::new(),
+            map: "crossfire".into(),
+            rng: 7,
+            items_cache: None,
+            next_join: 0.0,
+            next_debug: 0.0,
+            debug: false,
+            last_now: None,
+        }
+    }
+
+    #[test]
+    fn population_zero_or_many_humans_kicks() {
+        assert_eq!(Pop::decide(0, 2, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(2, 3, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(5, 0, 3, 16), Pop::Kick);
+    }
+
+    #[test]
+    fn population_one_human_grows_to_target_then_holds() {
+        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 2, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 3, 3, 16), Pop::Hold);
+        assert_eq!(Pop::decide(1, 4, 3, 16), Pop::Hold);
+    }
+
+    #[test]
+    fn population_respects_reserve_capacity() {
+        // Capacity 0 (foreign clients filled everything): never add.
+        assert_eq!(Pop::decide(1, 0, 3, 0), Pop::Hold);
+        // Target clamps to capacity.
+        assert_eq!(Pop::decide(1, 1, 3, 2), Pop::Add);
+        assert_eq!(Pop::decide(1, 2, 3, 2), Pop::Hold);
+    }
+
+    #[test]
+    fn population_follows_human_count_walk() {
+        // 0 -> 1 -> 2 -> 3 humans: bots join only at exactly one, kick the
+        // moment it changes; then back to 1 (join again) and 0 (kick).
+        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 1, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 2, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(1, 3, 3, 16), Pop::Hold);
+        assert_eq!(Pop::decide(2, 3, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(3, 0, 3, 16), Pop::Kick);
+        assert_eq!(Pop::decide(1, 0, 3, 16), Pop::Add);
+        assert_eq!(Pop::decide(0, 0, 3, 16), Pop::Kick);
+    }
+
+    #[test]
+    fn live_capacity_counts_every_foreign_client() {
+        let mut st = server(4, 3, 1);
+        st.bots = vec![bot(2, 0, false), bot(3, 1, true)];
+        // 16 slots, 1 reserved: 15 for non-owned clients. Our own bots
+        // (alive or corpse) occupy slots but do not count against us.
+        assert_eq!(st.bot_capacity(&[], 16), 15);
+        // A human, a foreign fake client and a foreign proxy spectator all
+        // eat the live budget: 16 - 1 reserve - 3 clients = 12.
+        assert_eq!(
+            st.bot_capacity(
+                &[
+                    player(1, false, false),
+                    player(9, true, false),
+                    player(10, false, true)
+                ],
+                16
+            ),
+            12
+        );
+        // Tiny server: 4 slots, reserve 1, 1 human -> exactly 2 bots may
+        // exist; 2 slots with 1 human -> no room for any bot.
+        let one = [player(1, false, false)];
+        assert_eq!(st.bot_capacity(&one, 4), 2);
+        assert_eq!(Pop::decide(1, 2, st.config.bot_count, 2), Pop::Hold);
+        assert_eq!(Pop::decide(1, 1, st.config.bot_count, 2), Pop::Add);
+        assert_eq!(st.bot_capacity(&one, 2), 0);
+        assert_eq!(Pop::decide(1, 0, st.config.bot_count, 0), Pop::Hold);
+    }
+
+    #[test]
+    fn reentrant_callbacks_queue_instead_of_panicking() {
+        let mut st = server(1, 1, 0);
+        st.bots = vec![bot(2, 0, false)];
+        STATE.with(|c| *c.borrow_mut() = Some(st));
+
+        // Free path: handled immediately, nothing queued.
+        super::death(1, 2, "glock");
+        STATE.with(|c| {
+            let s = c.borrow();
+            assert!(s.as_ref().unwrap().bots[0].respawn_at.is_some());
+        });
+        assert_eq!(super::drain_pending().len(), 0);
+
+        // FFI reentry: state borrowed (as during drive) -> the event is
+        // queued for the next frame, never lost, never cloned twice.
+        STATE.with(|c| {
+            let _guard = c.borrow();
+            super::death(3, 3, "glock");
+            super::command("pb_status");
+            super::hear(1, "hello");
+            assert_eq!(super::PENDING.with(|q| q.borrow().len()), 3);
+        });
+        // Queued events survive until the next frame drains them.
+        let drained = super::drain_pending();
+        assert_eq!(drained.len(), 3);
+        STATE.with(|c| *c.borrow_mut() = None);
+    }
+
+    fn player(slot: i32, fake: bool, proxy: bool) -> crate::world::Player {
+        crate::world::Player {
+            slot,
+            fake,
+            proxy,
+            ..crate::world::Player::default()
+        }
+    }
+
+    #[test]
+    fn pick_profile_never_duplicates_active_bots() {
+        let mut st = server(4, 3, 1);
+        st.bots = vec![bot(1, 0, false), bot(2, 2, false), bot(3, 3, true)];
+        // Active entries (including the dead one awaiting respawn) hold
+        // profiles 0, 2, 3; only profile 1 may be picked.
+        for _ in 0..50 {
+            assert_eq!(st.pick_profile(), 1);
+        }
+        // More entries than profiles: any index becomes legal again.
+        st.bots = (0..4).map(|i| bot(i as i32 + 1, i, false)).collect();
+        let pick = st.pick_profile();
+        assert!(pick < 4);
+    }
+
+    #[test]
+    fn respawn_delay_is_positive() {
+        assert!(RESPAWN_DELAY > 0.0);
+    }
+
+    #[test]
+    fn nav_file_names_are_sanitized_per_map() {
+        let mut st = server(1, 1, 0);
+        st.config_dir = PathBuf::from("valve/addons/paravibe/config");
+        assert_eq!(
+            st.nav_file("crossfire"),
+            PathBuf::from("valve/addons/paravibe/nav/crossfire.graph")
+        );
+        // Slashes, dots and odd bytes cannot escape the nav directory
+        // ("../../" folds to six underscores before "etc").
+        assert_eq!(
+            st.nav_file("../../etc/passwd"),
+            PathBuf::from("valve/addons/paravibe/nav/______etc_passwd.graph")
+        );
+        assert_eq!(
+            st.nav_file(".."),
+            PathBuf::from("valve/addons/paravibe/nav/map.graph")
+        );
+    }
+}

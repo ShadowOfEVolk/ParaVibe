@@ -1,0 +1,24 @@
+[package]
+name = "paravibe"
+description = "Vibecoded parabots"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+repository = "https://github.com/ShadowOfEVolk/ParaVibe"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam = "0.30"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+xash3d-ffi = { version = "=0.2.2", default-features = false, features = ["server", "glam", "std"] }
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

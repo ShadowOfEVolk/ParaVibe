@@ -1,0 +1,5 @@
+# ParaVibe runtime settings.
+bot_count = 3
+reserve_slots = 1
+seed = 42
+chat_enabled = true

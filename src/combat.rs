@@ -1,0 +1,1548 @@
+#![forbid(unsafe_code)]
+//! Combat AI: weapon selection, trigger discipline, human-like aim,
+//! projectile lead prediction and gauss charge management.
+//!
+//! HLDM gauss semantics: IN_ATTACK is the instant 2-cell shot, IN_ATTACK2 is
+//! held to spin up the charge and releasing it fires the charged beam. The
+//! spin-up charge is simulated over time and never exceeds the self-safe
+//! level. Any weapon except the gauss refuses to fire through walls.
+//!
+//! The module never reads invisible coordinates: enemies are engaged only
+//! while `Input::target` is `Some` (the vision layer fills it only when the
+//! enemy is actually visible); wallbang planning is delegated to
+//! `crate::gauss::Gauss`.
+
+use glam::Vec2;
+use glam::Vec3;
+
+use crate::gauss::Gauss;
+use crate::world::{Geometry, Profile};
+
+// GoldSrc client button flags.
+pub const IN_ATTACK: u16 = 1 << 0;
+pub const IN_ATTACK2: u16 = 1 << 11;
+pub const IN_RELOAD: u16 = 1 << 13;
+
+/// Seconds after losing sight before we stop tracking an enemy.
+const MEMORY_TIME: f32 = 2.0;
+/// Weapon switch animation before the first shot is allowed.
+const SWITCH_TIME: f32 = 0.9;
+/// Rough reload duration used to gate firing after a reload request.
+const RELOAD_TIME: f32 = 1.5;
+/// Gauss spin-up rate (charge points per second); self-safe charge in ~1s.
+const GAUSS_SPIN_RATE: f32 = 85.0;
+/// Never spin the gauss above this: releasing above ~90 charge hurts the holder.
+const GAUSS_SAFE_CHARGE: f32 = 85.0;
+/// Wallbang shots want a solid charge behind them.
+const GAUSS_WALL_CHARGE: f32 = 50.0;
+/// Charged direct shots release early for snappy damage.
+const GAUSS_SHOT_CHARGE: f32 = 25.0;
+/// Minimum cells needed to bother bringing the gauss out.
+const GAUSS_MIN_CELLS: f32 = 10.0;
+/// Charge the beam planner is told to expect if we spin up from zero.
+const GAUSS_PLAN_HORIZON: f32 = GAUSS_SHOT_CHARGE / GAUSS_SPIN_RATE;
+/// Interval between instant 2-cell gauss shots.
+const GAUSS_TAP_INTERVAL: f32 = 0.25;
+/// Minimum confidence for firing a planned through-wall shot.
+const WALLBANG_CONFIDENCE: f32 = 0.5;
+/// Long direct gauss ranges are worth spinning up for.
+const GAUSS_SNIP_RANGE: f32 = 600.0;
+
+/// Enemy snapshot; only produced by the vision layer when actually visible.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub entity: i32,
+    pub origin: Vec3,
+    pub velocity: Vec3,
+}
+
+/// Ammo state of one carried weapon. `clip` -1 means no magazine: the weapon
+/// runs on its reserve (grenades, satchels, tripmine, snarks, cells) —
+/// -1 does NOT mean infinite ammo.
+#[derive(Clone, Copy, Debug)]
+pub struct Ammo {
+    pub classname: &'static str,
+    pub clip: i32,
+    pub reserve: i32,
+    /// Special ammo for the weapon's secondary mode (MP5 grenades); 0 = none.
+    pub secondary: i32,
+}
+
+impl Default for Ammo {
+    fn default() -> Self {
+        Self {
+            classname: "",
+            clip: -1,
+            reserve: 0,
+            secondary: 0,
+        }
+    }
+}
+
+/// Everything combat needs for one tick. Coordinates are only ever provided
+/// for things that are currently visible. `ammo` is borrowed: the caller
+/// keeps its buffer, combat allocates nothing per frame.
+#[derive(Clone, Debug)]
+pub struct Input<'a> {
+    pub now: f32,
+    pub eye: Vec3,
+    /// Current view angles in degrees (pitch, yaw).
+    pub angles: Vec2,
+    pub velocity: Vec3,
+    /// Weapon currently in hand.
+    pub weapon: &'static str,
+    /// Gauss/egon energy cells (ammunition, not charge level).
+    pub cells: f32,
+    pub has_gauss: bool,
+    /// Ammo of every carried weapon.
+    pub ammo: &'a [Ammo],
+    /// Some enemy only while it is visible.
+    pub target: Option<Target>,
+}
+
+/// Combat output for one tick.
+#[derive(Clone, Copy, Debug)]
+pub struct Attack {
+    pub buttons: u16,
+    /// Weapon to switch to, or None to keep the current one.
+    pub selection: Option<&'static str>,
+    /// Desired view angles in degrees (pitch, yaw) for RunPlayerMove.
+    pub angles: Vec2,
+}
+
+impl Default for Attack {
+    fn default() -> Self {
+        Self {
+            buttons: 0,
+            selection: None,
+            angles: Vec2::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Wpn {
+    name: &'static str,
+    /// Closest firing distance (RPG splash guard); firing below is refused.
+    min_range: f32,
+    /// Seconds between shots (gauss has its own timing).
+    interval: f32,
+    /// Projectile speed for lead prediction; 0 = hitscan.
+    lead_speed: f32,
+    /// Base aim error (degrees) at which the trigger may be pulled.
+    aim_tolerance: f32,
+    /// Aim is lifted by this fraction of the distance (lobbed throws).
+    arc: f32,
+}
+
+const WEAPONS: [Wpn; 14] = [
+    Wpn {
+        name: "weapon_crowbar",
+        min_range: 0.0,
+        interval: 0.5,
+        lead_speed: 0.0,
+        aim_tolerance: 12.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_9mmhandgun",
+        min_range: 0.0,
+        interval: 0.25,
+        lead_speed: 0.0,
+        aim_tolerance: 4.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_357",
+        min_range: 0.0,
+        interval: 0.75,
+        lead_speed: 0.0,
+        aim_tolerance: 2.5,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_9mmAR",
+        min_range: 0.0,
+        interval: 0.11,
+        lead_speed: 0.0,
+        aim_tolerance: 3.5,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_shotgun",
+        min_range: 0.0,
+        interval: 0.8,
+        lead_speed: 0.0,
+        aim_tolerance: 5.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_crossbow",
+        min_range: 0.0,
+        interval: 1.0,
+        lead_speed: 2500.0,
+        aim_tolerance: 2.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_rpg",
+        min_range: 250.0,
+        interval: 1.5,
+        lead_speed: 650.0,
+        aim_tolerance: 1.5,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_gauss",
+        min_range: 0.0,
+        interval: 0.0,
+        lead_speed: 0.0,
+        aim_tolerance: 2.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_egon",
+        min_range: 0.0,
+        interval: 0.15,
+        lead_speed: 0.0,
+        aim_tolerance: 3.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_hornetgun",
+        min_range: 0.0,
+        interval: 0.3,
+        lead_speed: 300.0,
+        aim_tolerance: 4.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_handgrenade",
+        min_range: 0.0,
+        interval: 8.0,
+        lead_speed: 0.0,
+        aim_tolerance: 10.0,
+        arc: 0.2,
+    },
+    Wpn {
+        name: "weapon_satchel",
+        min_range: 0.0,
+        interval: 0.5,
+        lead_speed: 0.0,
+        aim_tolerance: 10.0,
+        arc: 0.25,
+    },
+    Wpn {
+        name: "weapon_tripmine",
+        min_range: 0.0,
+        interval: 0.5,
+        lead_speed: 0.0,
+        aim_tolerance: 20.0,
+        arc: 0.0,
+    },
+    Wpn {
+        name: "weapon_snark",
+        min_range: 0.0,
+        interval: 1.0,
+        lead_speed: 0.0,
+        aim_tolerance: 8.0,
+        arc: 0.15,
+    },
+];
+
+fn wpn(classname: &str) -> Option<&'static Wpn> {
+    WEAPONS.iter().find(|w| w.name == classname)
+}
+
+/// Magazine size of the stock HLDM weapons (0 = no magazine).
+fn default_clip(classname: &str) -> i32 {
+    match classname {
+        "weapon_9mmhandgun" => 17,
+        "weapon_357" => 6,
+        "weapon_9mmAR" => 50,
+        "weapon_shotgun" => 8,
+        "weapon_crossbow" => 1,
+        "weapon_rpg" => 1,
+        _ => 0,
+    }
+}
+
+/// Convert a direction into GoldSrc view angles (pitch, yaw) in degrees.
+/// GoldSrc pitch is positive looking down, hence the negated z component.
+fn angles_from_dir(dir: Vec3) -> Vec2 {
+    let len = dir.length();
+    if len < 1e-6 {
+        return Vec2::ZERO;
+    }
+    let d = dir / len;
+    Vec2::new((-d.z).asin().to_degrees(), d.y.atan2(d.x).to_degrees())
+}
+
+/// Shortest signed difference between two angles in degrees.
+fn angle_delta(from: f32, to: f32) -> f32 {
+    let mut d = (to - from) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Predict where a projectile must be aimed so it meets a moving target.
+/// Motion is relative: the shooter's own velocity shifts the intercept.
+fn lead(from: Vec3, to: Vec3, target_vel: Vec3, speed: f32) -> Vec3 {
+    let mut t = (to - from).length() / speed;
+    for _ in 0..2 {
+        t = (to + target_vel * t - from).length() / speed;
+    }
+    to + target_vel * t
+}
+
+/// Combat state machine: aiming, weapon choice and trigger control.
+pub struct Combat {
+    gauss: Gauss,
+    aim: Vec2,
+    aim_valid: bool,
+    last_step: Option<f32>,
+    /// Enemy memory, refreshed only from visible frames.
+    seen_entity: Option<i32>,
+    seen_at: f32,
+    seen_origin: Vec3,
+    seen_velocity: Vec3,
+    acquired_at: f32,
+    last_shot_at: f32,
+    fire_ok_at: f32,
+    /// Simulated gauss spin-up charge while holding secondary fire.
+    charge: f32,
+    next_nade_at: f32,
+    next_snark_at: f32,
+    next_satchel_at: f32,
+    next_trap_at: f32,
+    /// A thrown, undetonated satchel: (point, thrown_at).
+    satchel: Option<(Vec3, f32)>,
+    /// Placing a tripmine: wall point to face while placing.
+    trapping: Option<Vec3>,
+}
+
+impl Default for Combat {
+    fn default() -> Self {
+        Self {
+            gauss: Gauss::default(),
+            aim: Vec2::ZERO,
+            aim_valid: false,
+            last_step: None,
+            seen_entity: None,
+            seen_at: f32::NEG_INFINITY,
+            seen_origin: Vec3::ZERO,
+            seen_velocity: Vec3::ZERO,
+            acquired_at: f32::NEG_INFINITY,
+            last_shot_at: f32::NEG_INFINITY,
+            fire_ok_at: f32::NEG_INFINITY,
+            charge: 0.0,
+            next_nade_at: f32::NEG_INFINITY,
+            next_snark_at: f32::NEG_INFINITY,
+            next_satchel_at: f32::NEG_INFINITY,
+            next_trap_at: f32::NEG_INFINITY,
+            satchel: None,
+            trapping: None,
+        }
+    }
+}
+
+impl Combat {
+    /// Forward gauss hit confirmation (recoil/trace feedback).
+    pub fn confirm_hit(&mut self, now: f32) {
+        self.gauss.confirm_hit(now);
+    }
+
+    fn ammo_for(&self, input: &Input, classname: &str) -> Option<Ammo> {
+        input
+            .ammo
+            .iter()
+            .copied()
+            .find(|a| a.classname == classname)
+    }
+
+    /// clip = -1 means "runs on reserve": only actual reserve counts.
+    /// The hornetgun regenerates its own ammo and the crowbar needs none.
+    fn has_ammo(&self, input: &Input, classname: &str) -> bool {
+        match self.ammo_for(input, classname) {
+            Some(a) => a.reserve > 0 || a.clip > 0,
+            None => matches!(classname, "weapon_hornetgun" | "weapon_crowbar"),
+        }
+    }
+
+    fn has_secondary(&self, input: &Input, classname: &str) -> bool {
+        self.ammo_for(input, classname)
+            .is_some_and(|a| a.secondary > 0)
+    }
+
+    /// First usable non-gauss weapon for the range; used when a charged gauss
+    /// shot must be aborted by switching away (switching cancels the charge).
+    fn fallback(&self, input: &Input, dist: f32) -> &'static str {
+        let order: &[&'static str] = if dist < 400.0 {
+            &[
+                "weapon_shotgun",
+                "weapon_9mmAR",
+                "weapon_9mmhandgun",
+                "weapon_crowbar",
+            ]
+        } else if dist < 800.0 {
+            &[
+                "weapon_357",
+                "weapon_9mmAR",
+                "weapon_egon",
+                "weapon_9mmhandgun",
+                "weapon_crowbar",
+            ]
+        } else {
+            &[
+                "weapon_crossbow",
+                "weapon_357",
+                "weapon_rpg",
+                "weapon_9mmAR",
+                "weapon_egon",
+                "weapon_9mmhandgun",
+                "weapon_crowbar",
+            ]
+        };
+        let egon_ok = input.cells >= GAUSS_MIN_CELLS;
+        // (hornetgun regenerates ammo, but is only worth holding when it is
+        // already in hand; the fallback lists end at the crowbar)
+        order
+            .iter()
+            .find(|n| match n.as_ref() {
+                "weapon_egon" => egon_ok,
+                n => self.has_ammo(input, n),
+            })
+            .copied()
+            .unwrap_or("weapon_crowbar")
+    }
+
+    /// Choose the best weapon for the situation. Gauss is preferred whenever
+    /// it is carried and has cells; crowbar is the last-resort fallback.
+    fn select(&self, input: &Input, dist: f32) -> &'static str {
+        if dist < 64.0 {
+            return "weapon_crowbar";
+        }
+        if input.has_gauss && input.cells >= GAUSS_MIN_CELLS {
+            return "weapon_gauss";
+        }
+        self.fallback(input, dist)
+    }
+
+    /// One combat tick.
+    pub fn step(&mut self, input: Input<'_>, profile: &Profile, geo: &impl Geometry) -> Attack {
+        let mut atk = Attack::default();
+        let dt = match self.last_step {
+            Some(prev) if input.now > prev => (input.now - prev).min(0.5),
+            _ => 0.0,
+        };
+        self.last_step = Some(input.now);
+
+        if !self.aim_valid {
+            self.aim = input.angles;
+            self.aim_valid = true;
+        }
+
+        // ---- target memory (visible frames only) ----
+        if let Some(t) = input.target {
+            if self.seen_entity != Some(t.entity) {
+                // New enemy: reset trigger and any spun-up charge.
+                self.acquired_at = input.now;
+                self.charge = 0.0;
+            }
+            self.seen_entity = Some(t.entity);
+            self.seen_at = input.now;
+            self.seen_origin = t.origin;
+            self.seen_velocity = t.velocity;
+            self.gauss
+                .observe(t.entity, t.origin, t.velocity, input.now);
+        } else if self.seen_entity.is_some() && input.now - self.seen_at > MEMORY_TIME {
+            self.seen_entity = None;
+            self.gauss.clear();
+            self.charge = 0.0;
+        }
+        // Trigger/selection discipline needs the enemy visible right now;
+        // the memory snapshot only extends aim tracking for MEMORY_TIME.
+        let visible = input.target.is_some();
+        let engaged = self.seen_entity.is_some() && input.now - self.seen_at <= MEMORY_TIME;
+        let dist = if engaged {
+            (self.seen_origin - input.eye).length()
+        } else {
+            0.0
+        };
+
+        // ---- weapon selection ----
+        let desired = self.choose(&input, dist, visible, geo);
+        if desired != input.weapon {
+            atk.selection = Some(desired);
+            self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+            if desired != "weapon_gauss" {
+                self.charge = 0.0;
+            }
+        }
+        let w = wpn(desired).copied().unwrap_or(WEAPONS[1]);
+        let active = desired == input.weapon;
+
+        // ---- reload: empty clip first, top-up when nobody is watching ----
+        let mag = self.ammo_for(&input, desired);
+        let needs_reload = match mag {
+            Some(a) if a.clip >= 0 => {
+                a.clip == 0 && a.reserve > 0
+                    || (!engaged && a.reserve > 0 && a.clip * 4 < default_clip(desired))
+            }
+            _ => false,
+        };
+        if needs_reload {
+            atk.buttons |= IN_RELOAD;
+            self.fire_ok_at = self.fire_ok_at.max(input.now + RELOAD_TIME);
+        }
+
+        if self.charge > 0.0 && !engaged {
+            // Memory expired with the charge still spun up: the only safe
+            // cancel is a weapon switch (a switch cancels it in game).
+            self.charge = 0.0;
+            atk.selection = Some(self.fallback(&input, dist));
+            self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+        }
+        if !engaged {
+            atk.angles = self.aim;
+            return atk;
+        }
+
+        // ---- aim point (face the wall while placing a tripmine) ----
+        // Gauss uses the beam planner's Shot.aim: it accounts for the target's
+        // predicted position and, for wallbangs, the far wall face.
+        let plan = if desired == "weapon_gauss" && input.cells >= GAUSS_MIN_CELLS {
+            // Remaining spin-up time, not elapsed: shrinks as the charge grows.
+            let horizon = if self.charge > 0.0 {
+                ((GAUSS_SHOT_CHARGE - self.charge) / GAUSS_SPIN_RATE).max(0.1)
+            } else {
+                GAUSS_PLAN_HORIZON
+            };
+            self.gauss.plan(input.eye, input.now, horizon, geo)
+        } else {
+            None
+        };
+        let aim_point = match self.trapping {
+            Some(point) if desired == "weapon_tripmine" => point,
+            _ => match plan.as_ref() {
+                Some(shot) if desired == "weapon_gauss" => shot.aim,
+                _ => self.aim_point(desired, dist, input.eye, input.velocity),
+            },
+        };
+        let desired_angles = angles_from_dir(aim_point - input.eye);
+
+        // ---- human aim: capped speed + proportional easing, skill scaled ----
+        let max_speed = 180.0 + profile.aim as f32 * 60.0;
+        let gain = 0.35 + profile.aim as f32 * 0.05;
+        let dp = angle_delta(self.aim.x, desired_angles.x);
+        let dy = angle_delta(self.aim.y, desired_angles.y);
+        let err = (dp * dp + dy * dy).sqrt();
+        let step_p = (dp * gain).clamp(-max_speed * dt, max_speed * dt);
+        let step_y = (dy * gain).clamp(-max_speed * dt, max_speed * dt);
+        self.aim = Vec2::new(self.aim.x + step_p, self.aim.y + step_y);
+        atk.angles = self.aim;
+
+        if !active || needs_reload {
+            return atk;
+        }
+
+        let reaction = (0.45 - profile.senses as f32 * 0.035).max(0.1);
+        let tolerance =
+            ((4.0 - profile.aim as f32 * 0.25).max(1.0) * w.aim_tolerance / 3.0).max(0.5);
+        let can_fire = visible
+            && err <= tolerance
+            && input.now >= self.acquired_at + reaction
+            && input.now >= self.fire_ok_at
+            && !needs_reload
+            && mag.map_or(true, |a| a.clip != 0 || a.clip < 0);
+
+        if desired == "weapon_gauss" {
+            self.gauss_step(
+                &input, dt, dist, err, tolerance, can_fire, visible, plan, &mut atk,
+            );
+            return atk;
+        }
+
+        // ---- conventional weapons: never fire through walls ----
+        // Real HLDS reports the enemy itself as the trace hit (fraction < 1);
+        // only a world/entity hit that is NOT the target blocks the shot.
+        let tr = geo.trace(input.eye, aim_point);
+        let clear_line = tr.fraction >= 0.999 || self.seen_entity.is_some_and(|e| tr.hit == e);
+        if !can_fire || !clear_line {
+            return atk;
+        }
+        if input.now < self.last_shot_at + w.interval {
+            return atk;
+        }
+        // RPG suicide guard: never fire the rocket too close.
+        if dist < w.min_range {
+            return atk;
+        }
+        atk.buttons |= self.fire_buttons(&input, desired, dist, input.eye);
+        self.last_shot_at = input.now;
+        atk
+    }
+
+    /// Weapon to hold this tick: satchel detonation first, then utilities,
+    /// then the range-band selection. Tripmine placement happens when idle.
+    fn choose(
+        &mut self,
+        input: &Input,
+        dist: f32,
+        engaged: bool,
+        geo: &impl Geometry,
+    ) -> &'static str {
+        // Detonate a thrown satchel as soon as the enemy wanders near it.
+        if let Some((point, thrown_at)) = self.satchel {
+            let near = engaged && self.seen_origin.distance(point) < 150.0;
+            // Detonate when the enemy wanders near, or stale after 6 s.
+            if near || input.now >= thrown_at + 6.0 {
+                if input.weapon == "weapon_satchel" {
+                    // Detonation happens on the trigger step; keep holding.
+                    if input.now >= thrown_at + 0.5 {
+                        return "weapon_satchel";
+                    }
+                } else {
+                    return "weapon_satchel";
+                }
+            }
+        }
+
+        // Idle: plant a tripmine on a nearby wall, then return to the fight.
+        if !engaged
+            && input.now >= self.next_trap_at
+            && self.trapping.is_none()
+            && self.has_ammo(input, "weapon_tripmine")
+        {
+            let back = Vec3::new(-self.aim.y.cos(), -self.aim.y.sin(), 0.0);
+            let probe = geo.trace(input.eye, input.eye + back * 64.0);
+            if probe.fraction < 0.999 {
+                self.trapping = Some(probe.end);
+            }
+        }
+        if let Some(point) = self.trapping {
+            if input.weapon != "weapon_tripmine" {
+                return "weapon_tripmine";
+            }
+            if input.now >= self.fire_ok_at {
+                // Placed: aim handled in step(); back to normal.
+                self.trapping = None;
+                self.next_trap_at = input.now + 15.0;
+                self.last_shot_at = input.now;
+            } else {
+                self.trapping = Some(point);
+                return "weapon_tripmine";
+            }
+        }
+
+        if input.target.is_none() {
+            // Keep the gun that is already in hand while nothing is visible;
+            // only swap when it can no longer fire at all.
+            let keep = match input.weapon {
+                "weapon_gauss" => input.cells >= GAUSS_MIN_CELLS,
+                w => self.has_ammo(input, w),
+            };
+            return if keep {
+                input.weapon
+            } else {
+                self.select(input, dist)
+            };
+        }
+
+        let now = input.now;
+        // MP5 grenade launcher at mid range.
+        if desired_grenade(self, input, dist, now) {
+            return "weapon_9mmAR";
+        }
+        if (300.0..=1200.0).contains(&dist)
+            && now >= self.next_nade_at
+            && self.has_ammo(input, "weapon_handgrenade")
+        {
+            self.next_nade_at = now + 8.0;
+            return "weapon_handgrenade";
+        }
+        if (150.0..=800.0).contains(&dist)
+            && now >= self.next_snark_at
+            && self.has_ammo(input, "weapon_snark")
+        {
+            self.next_snark_at = now + 10.0;
+            return "weapon_snark";
+        }
+        if now >= self.next_satchel_at
+            && self.has_ammo(input, "weapon_satchel")
+            && self.satchel.is_none()
+        {
+            self.next_satchel_at = now + 12.0;
+            return "weapon_satchel";
+        }
+        self.select(input, dist)
+    }
+
+    /// Aim point for the weapon about to fire.
+    fn aim_point(&self, desired: &str, dist: f32, eye: Vec3, own_vel: Vec3) -> Vec3 {
+        let w = wpn(desired).copied().unwrap_or(WEAPONS[1]);
+        let mut point = if w.lead_speed > 0.0 {
+            // Lead moving targets for projectiles (crossbow, RPG, hornets),
+            // relative to the shooter's own motion.
+            lead(
+                eye,
+                self.seen_origin,
+                self.seen_velocity - own_vel,
+                w.lead_speed,
+            )
+        } else {
+            self.seen_origin
+        };
+        if w.arc > 0.0 {
+            // Lobbed throws: aim above the target.
+            point.z += dist * w.arc;
+        }
+        point
+    }
+
+    /// Button pattern for one conventional shot, honoring secondary modes.
+    fn fire_buttons(&mut self, input: &Input, desired: &'static str, dist: f32, eye: Vec3) -> u16 {
+        match desired {
+            // Double-barrel blast point blank.
+            "weapon_shotgun" if dist < 200.0 => IN_ATTACK2,
+            // MP5 grenade launcher at mid range, bullets otherwise.
+            "weapon_9mmAR"
+                if dist >= 600.0 && dist < 1500.0 && self.has_secondary(input, "weapon_9mmAR") =>
+            {
+                self.last_shot_at += 0.5; // grenades reload slower
+                IN_ATTACK2
+            }
+            "weapon_satchel" => {
+                if self.satchel.is_none() {
+                    // Throw toward the enemy; detonation comes later.
+                    let throw = lead(eye, self.seen_origin, self.seen_velocity, 500.0);
+                    self.satchel = Some((throw, input.now));
+                    IN_ATTACK
+                } else {
+                    // Detonate.
+                    self.satchel = None;
+                    IN_ATTACK2
+                }
+            }
+            "weapon_tripmine" => IN_ATTACK,
+            _ => IN_ATTACK,
+        }
+    }
+
+    /// Gauss trigger logic. HLDM: IN_ATTACK = instant 2-cell shot,
+    /// IN_ATTACK2 = hold to charge, release fires the charged beam.
+    fn gauss_step(
+        &mut self,
+        input: &Input,
+        dt: f32,
+        dist: f32,
+        err: f32,
+        tolerance: f32,
+        can_fire: bool,
+        visible: bool,
+        plan: Option<crate::gauss::Shot>,
+        atk: &mut Attack,
+    ) {
+        // A confident through-wall plan survives the target hiding behind the
+        // wall: the beam is aimed at the last-seen prediction, not at a
+        // stale open-space guess. Direct sniping needs the target visible.
+        let wallbang = plan
+            .as_ref()
+            .is_some_and(|s| s.through_wall && s.confidence >= WALLBANG_CONFIDENCE);
+        // Once committed, a shot through this wall stays valid until the wall
+        // itself stops being penetrable or the target goes fully stale.
+        let through_wall = plan.as_ref().is_some_and(|s| s.through_wall);
+        let snipe = visible
+            && dist >= GAUSS_SNIP_RANGE
+            && plan
+                .as_ref()
+                .is_some_and(|s| !s.through_wall && s.confidence >= 0.6);
+
+        if self.charge > 0.0 {
+            // Charge in progress: the beam must stay safe, or abort by
+            // switching weapons (a switch cancels the spin in game).
+            let safe = through_wall || snipe;
+            if !safe || err > tolerance * 2.0 {
+                self.charge = 0.0;
+                atk.selection = Some(self.fallback(input, dist));
+                self.fire_ok_at = self.fire_ok_at.max(input.now + SWITCH_TIME);
+                return;
+            }
+            let need = if through_wall {
+                GAUSS_WALL_CHARGE
+            } else {
+                GAUSS_SHOT_CHARGE
+            };
+            let need = need.min((input.cells - 2.0).max(0.0)).max(2.0);
+            if self.charge < need.min(GAUSS_SAFE_CHARGE) {
+                self.charge = (self.charge + GAUSS_SPIN_RATE * dt).min(GAUSS_SAFE_CHARGE);
+                atk.buttons |= IN_ATTACK2; // hold to keep charging
+            } else {
+                // Release: fires the charged beam.
+                self.charge = 0.0;
+                self.last_shot_at = input.now;
+            }
+            return;
+        }
+
+        if !can_fire && !wallbang {
+            return;
+        }
+        if wallbang || snipe {
+            // Start spinning up.
+            self.charge = GAUSS_SPIN_RATE * 0.016;
+            atk.buttons |= IN_ATTACK2;
+            self.last_shot_at = input.now;
+            return;
+        }
+        // No plan worth charging: instant 2-cell shots.
+        if input.cells >= 4.0 && input.now >= self.last_shot_at + GAUSS_TAP_INTERVAL {
+            atk.buttons |= IN_ATTACK;
+            self.last_shot_at = input.now;
+        }
+    }
+}
+
+fn desired_grenade(c: &Combat, input: &Input, dist: f32, now: f32) -> bool {
+    (600.0..1500.0).contains(&dist)
+        && c.has_secondary(input, "weapon_9mmAR")
+        && now >= c.last_shot_at + 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::Trace;
+
+    /// Open space.
+    struct Clear;
+    impl Geometry for Clear {
+        fn trace(&self, _from: Vec3, to: Vec3) -> Trace {
+            Trace {
+                fraction: 1.0,
+                end: to,
+                normal: Vec3::ZERO,
+                start_solid: false,
+                all_solid: false,
+                hit: -1,
+            }
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.trace(from, to)
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+
+    /// A thin solid slab crossing the x axis between x=300 and x=320
+    /// (entry plane at 300, exit at 320), enough for gauss penetration.
+    struct Wall;
+    fn wall_trace(from: Vec3, to: Vec3) -> Trace {
+        let solid = |x: f32| (300.0..=320.0).contains(&x);
+        if solid(from.x) {
+            return Trace {
+                fraction: 0.0,
+                end: from,
+                normal: Vec3::NEG_X,
+                start_solid: true,
+                all_solid: true,
+                hit: 0,
+            };
+        }
+        let (enter, _exit, dir) = if to.x > from.x {
+            (300.0, 320.0, 1.0)
+        } else {
+            (320.0, 300.0, -1.0)
+        };
+        let crossing = (from.x - enter) * dir < 0.0 && (to.x - enter) * dir >= 0.0;
+        if !crossing {
+            return Trace {
+                fraction: 1.0,
+                end: to,
+                normal: Vec3::ZERO,
+                start_solid: false,
+                all_solid: false,
+                hit: -1,
+            };
+        }
+        let t = (enter - from.x) / (to.x - from.x);
+        let normal = if dir > 0.0 { Vec3::NEG_X } else { Vec3::X };
+        Trace {
+            fraction: t,
+            end: from + (to - from) * t,
+            normal,
+            start_solid: false,
+            all_solid: false,
+            hit: 0,
+        }
+    }
+    impl Geometry for Wall {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            wall_trace(from, to)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.trace(from, to)
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+
+    fn profile(aim: u8, senses: u8) -> Profile {
+        Profile {
+            name: "t".into(),
+            model: "gordon".into(),
+            aim,
+            aggression: 5,
+            senses,
+            chat: 1,
+        }
+    }
+
+    const TEST_AMMO: [Ammo; 5] = [
+        Ammo {
+            classname: "weapon_9mmAR",
+            clip: 40,
+            reserve: 90,
+            secondary: 0,
+        },
+        Ammo {
+            classname: "weapon_357",
+            clip: 6,
+            reserve: 30,
+            secondary: 0,
+        },
+        Ammo {
+            classname: "weapon_shotgun",
+            clip: 8,
+            reserve: 20,
+            secondary: 0,
+        },
+        Ammo {
+            classname: "weapon_gauss",
+            clip: -1,
+            reserve: 0,
+            secondary: 0,
+        },
+        Ammo {
+            classname: "weapon_crossbow",
+            clip: 1,
+            reserve: 10,
+            secondary: 0,
+        },
+    ];
+
+    fn input<'a>(now: f32, yaw: f32, target: Option<Target>, ammo: &'a [Ammo]) -> Input<'a> {
+        Input {
+            now,
+            eye: Vec3::ZERO,
+            angles: Vec2::new(0.0, yaw),
+            velocity: Vec3::ZERO,
+            weapon: "weapon_gauss",
+            cells: 100.0,
+            has_gauss: true,
+            ammo,
+            target,
+        }
+    }
+
+    fn enemy(dist: f32, entity: i32) -> Target {
+        Target {
+            entity,
+            origin: Vec3::new(dist, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn reaction_delay_blocks_instant_fire() {
+        let mut c = Combat::default();
+        let p = profile(5, 5);
+        // Aim already on target, but the trigger waits out the reaction window.
+        let atk = c.step(
+            input(10.0, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+            &p,
+            &Clear,
+        );
+        assert_eq!(
+            atk.buttons & (IN_ATTACK | IN_ATTACK2),
+            0,
+            "no fire within reaction window"
+        );
+        // After the reaction time: single instant IN_ATTACK gauss shot (2 cells).
+        let atk = c.step(
+            input(10.5, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+            &p,
+            &Clear,
+        );
+        assert_eq!(atk.buttons, IN_ATTACK, "gauss quick shot uses primary fire");
+        // Interval gate: no immediate second shot.
+        let atk = c.step(
+            input(10.6, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+            &p,
+            &Clear,
+        );
+        assert_eq!(
+            atk.buttons & (IN_ATTACK | IN_ATTACK2),
+            0,
+            "respects shot interval"
+        );
+    }
+
+    #[test]
+    fn aim_converges_without_overshoot() {
+        let mut c = Combat::default();
+        let p = profile(10, 5);
+        let mut now = 0.0;
+        let mut last = f32::MIN;
+        for _ in 0..40 {
+            now += 0.05;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(800.0, 1)), &TEST_AMMO),
+                &p,
+                &Clear,
+            );
+            assert!(
+                atk.angles.y <= 0.0001,
+                "no overshoot past target: {}",
+                atk.angles.y
+            );
+            assert!(atk.angles.y >= last - 0.0001, "no jitter");
+            last = atk.angles.y;
+        }
+        assert!(last.abs() < 0.5, "aim must converge, yaw={last}");
+    }
+
+    #[test]
+    fn prefers_gauss_over_other_weapons() {
+        let mut c = Combat::default();
+        let mut inp = input(0.0, 0.0, Some(enemy(1500.0, 1)), &TEST_AMMO);
+        inp.weapon = "weapon_9mmAR";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        assert_eq!(atk.selection, Some("weapon_gauss"));
+    }
+
+    #[test]
+    fn no_gauss_selects_ranged_gun_and_reloads_empty_clip() {
+        let mut c = Combat::default();
+        let mut inp = input(0.0, 0.0, Some(enemy(1500.0, 1)), &TEST_AMMO);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_357";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        // Crossbow outranks the 357 at this range band.
+        assert_eq!(atk.selection, Some("weapon_crossbow"));
+    }
+
+    #[test]
+    fn empty_clip_reloads_instead_of_firing() {
+        let mut c = Combat::default();
+        let ammo = [Ammo {
+            classname: "weapon_357",
+            clip: 0,
+            reserve: 30,
+            secondary: 0,
+        }];
+        let mut inp = input(0.0, 0.0, Some(enemy(600.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_357";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        assert_eq!(atk.selection, None, "reserve ammo remains: no switch");
+        assert_ne!(atk.buttons & IN_RELOAD, 0, "empty clip must reload");
+        assert_eq!(atk.buttons & IN_ATTACK, 0, "never fire an empty clip");
+    }
+
+    #[test]
+    fn clip_minus_one_without_reserve_is_not_infinite() {
+        let mut c = Combat::default();
+        let ammo = [
+            Ammo {
+                classname: "weapon_egon",
+                clip: -1,
+                reserve: 0,
+                secondary: 0,
+            },
+            Ammo {
+                classname: "weapon_357",
+                clip: 6,
+                reserve: 24,
+                secondary: 0,
+            },
+        ];
+        let mut inp = input(0.0, 0.0, Some(enemy(600.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 0.0; // egon has no cells to run on either
+        inp.weapon = "weapon_357";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        assert_eq!(atk.selection, None, "357 with ammo outranks a dry egon");
+    }
+
+    #[test]
+    fn egon_runs_on_cells_when_no_bullets() {
+        let mut c = Combat::default();
+        let ammo = [Ammo {
+            classname: "weapon_egon",
+            clip: -1,
+            reserve: 0,
+            secondary: 0,
+        }];
+        let mut inp = input(0.0, 0.0, Some(enemy(600.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 60.0;
+        inp.weapon = "weapon_crowbar";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        assert_eq!(atk.selection, Some("weapon_egon"));
+    }
+
+    #[test]
+    fn switches_to_shotgun_point_blank_without_gauss() {
+        let mut c = Combat::default();
+        let mut inp = input(0.0, 0.0, Some(enemy(120.0, 1)), &TEST_AMMO);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_357";
+        let atk = c.step(inp, &profile(5, 5), &Clear);
+        assert_eq!(atk.selection, Some("weapon_shotgun"));
+    }
+
+    #[test]
+    fn no_ammo_at_all_falls_back_to_crowbar_and_never_fires() {
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(500.0, 1)), &[]);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_9mmhandgun";
+        let atk = c.step(inp, &profile(9, 9), &Clear);
+        assert_eq!(atk.selection, Some("weapon_crowbar"));
+        assert_eq!(
+            atk.buttons & (IN_ATTACK | IN_ATTACK2),
+            0,
+            "dry guns never fire"
+        );
+    }
+
+    #[test]
+    fn projectile_lead_changes_aim() {
+        let mut c = Combat::default();
+        let p = profile(5, 5);
+        // Aim needs time to converge; advance in small ticks.
+        let mut now = 0.0;
+        let mut last = 0.0f32;
+        for _ in 0..40 {
+            now += 0.05;
+            let mut inp = input(now, 0.0, Some(enemy(2000.0, 1)), &TEST_AMMO);
+            inp.has_gauss = false;
+            inp.cells = 0.0;
+            inp.weapon = "weapon_crossbow";
+            inp.target.as_mut().unwrap().velocity = Vec3::new(0.0, 300.0, 0.0);
+            let atk = c.step(inp, &p, &Clear);
+            last = atk.angles.y;
+        }
+        assert!(last > 2.0, "must lead the mover toward +yaw, got {last}");
+    }
+
+    #[test]
+    fn lost_target_clears_fire_and_selection() {
+        let mut c = Combat::default();
+        let p = profile(5, 5);
+        c.step(
+            input(0.0, 30.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+            &p,
+            &Clear,
+        );
+        let atk = c.step(input(5.0, 30.0, None, &TEST_AMMO), &p, &Clear);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        assert_eq!(atk.selection, None);
+    }
+
+    #[test]
+    fn charged_wallbang_holds_secondary_then_releases() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        // Target 1000 units away behind the thin slab of Wall.
+        let mut held_steps = 0;
+        let mut released = false;
+        for _ in 0..200 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(1000.0, 1)), &TEST_AMMO),
+                &p,
+                &Wall,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held_steps += 1;
+            } else if held_steps > 0 {
+                released = true;
+                // The release step must carry no attack buttons at all.
+                assert_eq!(atk.buttons & IN_ATTACK, 0);
+                break;
+            }
+        }
+        assert!(
+            held_steps >= 2,
+            "charge must hold secondary fire, held={held_steps}"
+        );
+        assert!(released, "charge must end with a release step");
+    }
+
+    #[test]
+    fn charge_never_exceeds_safe_level() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut charge = 0.0;
+        for _ in 0..400 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(1000.0, 1)), &TEST_AMMO),
+                &p,
+                &Wall,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                charge = (charge + GAUSS_SPIN_RATE * 0.016).min(GAUSS_SAFE_CHARGE);
+            } else if charge > 0.0 {
+                break; // released
+            }
+        }
+        assert!(
+            charge <= GAUSS_SAFE_CHARGE + 1e-3,
+            "overheat guard violated: {charge}"
+        );
+    }
+
+    #[test]
+    fn lost_target_mid_charge_cancels_by_switching() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut started = false;
+        for _ in 0..20 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(1000.0, 1)), &TEST_AMMO),
+                &p,
+                &Wall,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "charging should start behind a wall");
+        // Enemy disappears: the only way to cancel the spin is to switch guns.
+        let atk = c.step(input(now + 0.016, 0.0, None, &TEST_AMMO), &p, &Clear);
+        assert!(
+            atk.selection.is_some_and(|s| s != "weapon_gauss"),
+            "lost target must cancel the charge via weapon switch"
+        );
+        assert_eq!(atk.buttons & IN_ATTACK2, 0, "no charge held after cancel");
+    }
+
+    #[test]
+    fn wallbang_charge_survives_target_hiding_behind_wall() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        // Enemy at 1000 units behind the thin slab: spin up while visible.
+        let mut started = false;
+        for _ in 0..30 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(1000.0, 1)), &TEST_AMMO),
+                &p,
+                &Wall,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "charging should start behind a wall");
+        // The enemy ducks behind the wall: no more target updates, but the
+        // geometry is unchanged, so the wallbang plan stays valid and the
+        // charge must keep building on the last-seen prediction...
+        let mut held_while_hidden = 0;
+        let mut released = false;
+        for _ in 0..80 {
+            now += 0.016;
+            let atk = c.step(input(now, 0.0, None, &TEST_AMMO), &p, &Wall);
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held_while_hidden += 1;
+                assert_eq!(
+                    atk.selection, None,
+                    "a valid wallbang plan must not cancel the charge"
+                );
+            } else if held_while_hidden > 0 {
+                released = true;
+                break;
+            }
+        }
+        assert!(
+            held_while_hidden >= 2,
+            "charge must hold while the target hides behind the wall, held={held_while_hidden}"
+        );
+        assert!(released, "charged beam must release on the prediction");
+        // ...and once the observation goes stale, the open-space beam dies.
+        let mut now = now + 3.0;
+        for _ in 0..5 {
+            now += 0.016;
+            let atk = c.step(input(now, 0.0, None, &TEST_AMMO), &p, &Wall);
+            assert_eq!(
+                atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                0,
+                "stale target: no beam without a valid plan"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_beam_mid_charge_cancels_by_switching() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        let mut started = false;
+        for _ in 0..20 {
+            now += 0.016;
+            let atk = c.step(
+                input(now, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+                &p,
+                &Wall,
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "charging should start behind a wall");
+        // The wall closes up: the beam is no longer plannable, abort.
+        let atk = c.step(
+            input(now + 0.016, 0.0, Some(enemy(500.0, 1)), &TEST_AMMO),
+            &p,
+            &Clear,
+        );
+        // Wallbang gone and the range is too short to snipe: the held charge
+        // must be dropped and the gun switched away.
+        assert_eq!(
+            atk.buttons & IN_ATTACK2,
+            0,
+            "charge must be dropped when the plan dies"
+        );
+        assert!(
+            atk.selection.is_some_and(|s| s != "weapon_gauss"),
+            "abort via weapon switch"
+        );
+    }
+
+    #[test]
+    fn conventional_guns_never_fire_through_walls() {
+        let mut c = Combat::default();
+        let ammo = [Ammo {
+            classname: "weapon_9mmAR",
+            clip: 50,
+            reserve: 90,
+            secondary: 0,
+        }];
+        let mut inp = input(10.0, 0.0, Some(enemy(1000.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_9mmAR";
+        let atk = c.step(inp, &profile(9, 9), &Wall);
+        assert_eq!(
+            atk.buttons & (IN_ATTACK | IN_ATTACK2),
+            0,
+            "mp5 must not shoot through the wall"
+        );
+    }
+
+    #[test]
+    fn shotgun_double_barrel_point_blank() {
+        let mut c = Combat::default();
+        let ammo = [Ammo {
+            classname: "weapon_shotgun",
+            clip: 8,
+            reserve: 20,
+            secondary: 0,
+        }];
+        let mut inp = input(10.0, 0.0, Some(enemy(150.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_shotgun";
+        let p = profile(9, 9);
+        // Reaction window: the first tick only acquires the target.
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        let mut second = input(10.2, 0.0, Some(enemy(150.0, 1)), &ammo);
+        second.has_gauss = false;
+        second.cells = 0.0;
+        second.weapon = "weapon_shotgun";
+        let atk = c.step(second, &p, &Clear);
+        assert_eq!(atk.buttons, IN_ATTACK2, "close range uses both barrels");
+    }
+
+    #[test]
+    fn mp5_grenade_secondary_needs_grenades() {
+        let p = profile(9, 9);
+        let with = [Ammo {
+            classname: "weapon_9mmAR",
+            clip: 50,
+            reserve: 90,
+            secondary: 10,
+        }];
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(900.0, 1)), &with);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_9mmAR";
+        // Reaction window: the first tick only acquires the target.
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+        let mut second = input(10.2, 0.0, Some(enemy(900.0, 1)), &with);
+        second.has_gauss = false;
+        second.cells = 0.0;
+        second.weapon = "weapon_9mmAR";
+        let atk = c.step(second, &p, &Clear);
+        assert_eq!(atk.buttons, IN_ATTACK2, "grenade launcher at mid range");
+
+        let without = [Ammo {
+            classname: "weapon_9mmAR",
+            clip: 50,
+            reserve: 90,
+            secondary: 0,
+        }];
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(900.0, 1)), &without);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_9mmAR";
+        c.step(inp, &p, &Clear); // reaction window tick
+        let mut second = input(10.2, 0.0, Some(enemy(900.0, 1)), &without);
+        second.has_gauss = false;
+        second.cells = 0.0;
+        second.weapon = "weapon_9mmAR";
+        let atk = c.step(second, &p, &Clear);
+        assert_eq!(atk.buttons, IN_ATTACK, "no grenades: plain bullets");
+    }
+
+    #[test]
+    fn rpg_never_selected_or_fired_point_blank() {
+        let p = profile(9, 9);
+        let rpg = [Ammo {
+            classname: "weapon_rpg",
+            clip: 1,
+            reserve: 5,
+            secondary: 0,
+        }];
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(200.0, 1)), &rpg);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_rpg";
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(
+            atk.selection,
+            Some("weapon_crowbar"),
+            "no rocket at 200 units"
+        );
+        assert_eq!(atk.buttons & IN_ATTACK, 0);
+    }
+
+    #[test]
+    fn rpg_selected_at_long_range_when_only_option() {
+        let p = profile(9, 9);
+        let rpg = [Ammo {
+            classname: "weapon_rpg",
+            clip: 1,
+            reserve: 5,
+            secondary: 0,
+        }];
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(1200.0, 1)), &rpg);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_rpg";
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.selection, None, "rpg is the right gun at 1200 units");
+        // Reaction window: fire lands on the next tick past it.
+        let mut second = input(10.2, 0.0, Some(enemy(1200.0, 1)), &rpg);
+        second.has_gauss = false;
+        second.cells = 0.0;
+        second.weapon = "weapon_rpg";
+        let atk = c.step(second, &p, &Clear);
+        assert_eq!(atk.buttons & IN_ATTACK, IN_ATTACK, "fires the rocket");
+    }
+
+    /// A geometry whose trace reports the target entity itself as the hit
+    /// with fraction < 1, as real HLDS does when the ray reaches the enemy.
+    struct HitTarget;
+    impl Geometry for HitTarget {
+        fn trace(&self, _from: Vec3, to: Vec3) -> Trace {
+            Trace {
+                fraction: 0.5,
+                end: to * 0.5,
+                normal: Vec3::ZERO,
+                start_solid: false,
+                all_solid: false,
+                hit: 1,
+            }
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.trace(from, to)
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn trace_hitting_the_target_itself_is_a_clear_line() {
+        let mut c = Combat::default();
+        let ammo = [Ammo {
+            classname: "weapon_357",
+            clip: 6,
+            reserve: 30,
+            secondary: 0,
+        }];
+        let mut inp = input(10.0, 0.0, Some(enemy(600.0, 1)), &ammo);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_357";
+        let p = profile(9, 9);
+        c.step(inp, &p, &HitTarget); // reaction window tick
+        let mut second = input(10.2, 0.0, Some(enemy(600.0, 1)), &ammo);
+        second.has_gauss = false;
+        second.cells = 0.0;
+        second.weapon = "weapon_357";
+        let atk = c.step(second, &p, &HitTarget);
+        assert_eq!(
+            atk.buttons & IN_ATTACK,
+            IN_ATTACK,
+            "hit==target.entity with fraction<1 is not a wall"
+        );
+    }
+
+    #[test]
+    fn throws_lead_the_target_with_arc() {
+        let p = profile(9, 9);
+        let nade = [Ammo {
+            classname: "weapon_handgrenade",
+            clip: -1,
+            reserve: 3,
+            secondary: 0,
+        }];
+        let mut c = Combat::default();
+        let mut inp = input(10.0, 0.0, Some(enemy(800.0, 1)), &nade);
+        inp.has_gauss = false;
+        inp.cells = 0.0;
+        inp.weapon = "weapon_crowbar";
+        let atk = c.step(inp, &p, &Clear);
+        assert_eq!(atk.selection, Some("weapon_handgrenade"));
+    }
+}

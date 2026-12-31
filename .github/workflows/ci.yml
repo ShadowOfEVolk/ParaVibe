@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -o dist .
+      # ABI checks: must be a 32-bit i386 shared object with glibc imports
+      # and exported text symbols.
+      - name: readelf — ELF class/machine and dynamic deps
+        run: |
+          readelf -h dist/paravibe.so | tee readelf-header.txt
+          grep -q "Class:.*ELF32" readelf-header.txt
+          grep -q "Machine:.*Intel 80386" readelf-header.txt
+          grep -q "Type:.*DYN (Shared object file)" readelf-header.txt
+          readelf -d dist/paravibe.so | tee readelf-dynamic.txt
+          grep -q "NEEDED.*Shared library: \[libc.so.6\]" readelf-dynamic.txt
+      - name: nm — all 7 required exports present
+        run: |
+          nm -D --defined-only dist/paravibe.so > nm-defined.txt
+          for sym in GiveFnptrsToDll Meta_Init Meta_Query Meta_Attach Meta_Detach GetEntityAPI GetEngineFunctions; do
+            grep -q " T $sym" nm-defined.txt || { echo "missing export: $sym"; exit 1; }
+          done

@@ -1,0 +1,97 @@
+//! World geometry and entity views. Safe types shared by all modules.
+
+use glam::Vec3;
+
+/// Ray/hull trace result against the world.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Trace {
+    pub fraction: f32,
+    pub end: Vec3,
+    pub normal: Vec3,
+    pub start_solid: bool,
+    pub all_solid: bool,
+    pub hit: i32, // edict index, 0 = world
+}
+
+pub trait Geometry {
+    fn trace(&self, from: Vec3, to: Vec3) -> Trace;
+    fn hull(&self, from: Vec3, to: Vec3, duck: bool) -> Trace;
+    fn hazardous(&self, point: Vec3) -> bool;
+}
+
+/// Bot personality parsed from characters.cfg.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub name: String,
+    pub model: String,
+    pub aim: u8,        // 1..=10
+    pub aggression: u8, // 1..=10
+    pub senses: u8,     // 1..=10
+    pub chat: u8,       // 1..=10
+}
+
+/// Player entity view.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Player {
+    pub slot: i32,
+    pub pos: Vec3,
+    pub eye: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub armor: f32,
+    pub weapons: u32,
+    pub active: u8,
+    pub ammo: [i32; 32], // indexed by weapon
+    pub clip: i32,
+    pub longjump: bool,
+    pub alive: bool,
+    pub grounded: bool,
+    pub water: i32,
+    pub ladder: bool,
+    pub team: i32,
+    pub ducked: bool,
+    pub max_speed: f32,
+    pub userid: i32,
+    pub fake: bool,
+    pub proxy: bool,
+}
+
+/// Pickup item view.
+#[derive(Clone, Debug, Default)]
+pub struct Item {
+    pub id: i32,
+    pub pos: Vec3,
+    pub classname: String,
+    pub available: bool,
+}
+
+/// Per-frame bot output handed to engine drive.
+#[derive(Clone, Debug, Default)]
+pub struct Action {
+    pub angles: Vec3,
+    pub forward: f32,
+    pub side: f32,
+    pub up: f32,
+    pub buttons: u16,
+    pub selection: Option<&'static str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sensible() {
+        let t = Trace::default();
+        assert_eq!(t.hit, 0);
+        let p = Player::default();
+        assert!(!p.alive && !p.fake && p.slot == 0);
+    }
+
+    #[test]
+    fn action_default_selection_none() {
+        assert!(Action::default().selection.is_none());
+    }
+}

@@ -1,0 +1,6 @@
+# Build context needs only the manifest, lockfile and sources
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!src/**

@@ -1,0 +1,1121 @@
+//! HLDM-style bot movement decisions: steering, jumping, bhop, longjump,
+//! air strafing, combat dodging, ladders, unstuck and Gauss jumps.
+//!
+//! Pure decision layer: no FFI, no input reading. One call per bot frame,
+//! the result is fed straight into `RunPlayerMove`.
+
+#![forbid(unsafe_code)]
+
+use glam::Vec3;
+
+use crate::world::Geometry;
+
+// HLSDK inbutton.h bits. Movement never emits fire bits (the brain owns them
+// and fires when Motion.aim is Some); IN_LEFT/IN_RIGHT are never used either.
+pub const IN_JUMP: u16 = 1 << 1;
+pub const IN_DUCK: u16 = 1 << 2;
+pub const IN_FORWARD: u16 = 1 << 3;
+pub const IN_BACK: u16 = 1 << 4;
+pub const IN_MOVELEFT: u16 = 1 << 9;
+pub const IN_MOVERIGHT: u16 = 1 << 10;
+
+// HL movement constants (sv_ defaults, metric units, seconds).
+const GRAVITY: f32 = 800.0;
+const PIT_DEPTH: f32 = 60.0; // drop deeper than this counts as a pit
+const PROBE_EXTRA: f32 = 24.0; // look this far beyond the next frame's travel
+const HOT_LOOKAHEAD: f32 = 56.0; // stop this far before hazardous floors
+const GAP_STEP: f32 = 8.0; // resolution of the gap width scan
+const GAP_SCAN: f32 = 640.0; // furthest gap width we measure
+const EDGE_HOLD: f32 = 1.5; // seconds at a gap edge before picking a side route
+const LONGJUMP_MIN_SPEED: f32 = 300.0; // run-up speed needed for a longjump
+const LONGJUMP_MAX_GAP: f32 = 320.0; // widest gap a longjump crosses
+const FLAT_LJ_MIN_DIST: f32 = 350.0; // longjump on flat ground at least this far from the goal
+const FLAT_RUNWAY: f32 = 320.0; // clear, flat runway a flat-ground longjump needs
+const LJ_COOLDOWN: f32 = 1.5; // pause between longjumps
+const GAUSS_CHARGE_TIME: f32 = 0.5; // seconds holding secondary before the impulse
+const GAUSS_MAX_GAP: f32 = 620.0; // widest gap worth a Gauss jump
+const GAUSS_HBOOST: f32 = 720.0; // simulated recoil velocity, horizontal
+const GAUSS_VBOOST: f32 = 420.0; // simulated recoil velocity, vertical
+const GAUSS_COOLDOWN: f32 = 2.0;
+const DODGE_RANGE: f32 = 500.0;
+const DODGE_PERIOD: f32 = 0.7; // seconds per strafe direction in combat
+const STUCK_TIME: f32 = 1.0; // seconds of no progress before unstuck kicks in
+const STUCK_SPEED: f32 = 5.0; // slower than this (u/s) counts as no progress
+
+/// One tick of bot perception. `pos` is entity origin (not feet), yaw in degrees.
+#[derive(Clone, Debug)]
+pub struct Input {
+    pub pos: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,          // current facing, degrees
+    pub destination: Vec3, // world point to reach
+    pub max_speed: f32,    // sv_maxspeed for this client
+    pub dt: f32,           // frame time, seconds
+    pub on_ground: bool,
+    pub ducked: bool, // currently holding duck
+    pub on_ladder: bool,
+    pub longjump: bool,       // bot has the longjump module
+    pub gauss_ready: bool,    // bot may fire a Gauss jump
+    pub threat: Option<Vec3>, // enemy origin for combat dodging
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            pos: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            destination: Vec3::ZERO,
+            max_speed: 320.0,
+            dt: 0.015,
+            on_ground: true,
+            ducked: false,
+            on_ladder: false,
+            longjump: false,
+            gauss_ready: false,
+            threat: None,
+        }
+    }
+}
+
+/// Client command for one frame, consumed by `RunPlayerMove`.
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    pub forward: f32, // +forward / -back
+    pub side: f32,    // +right / -left
+    pub up: f32,      // +up (ladders, swimming)
+    pub buttons: u16,
+    pub aim: Option<Vec3>, // Some(world point) => fire attack toward it (Gauss jump)
+}
+
+/// Longjump state machine: run-up done -> duck for one frame -> duck+jump the next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Lj {
+    #[default]
+    Idle,
+    Armed,
+}
+
+/// Movement decision maker. Holds only per-bot timers/states; `Default` starts idle.
+#[derive(Debug, Default)]
+pub struct Movement {
+    lj: Lj,
+    lj_cd: f32,     // longjump cooldown
+    edge_t: f32,    // seconds held at a gap edge
+    edge_dir: f32,  // sidestep direction picked at the edge: 0 none, else ±1
+    dodge_dir: f32, // +1 right, -1 left
+    dodge_t: f32,
+    stuck_t: f32,
+    last_pos: Vec3,
+    gauss_cd: f32,
+    gauss_charge: f32, // >0 while charging the gauss secondary
+    gauss_aim: Vec3,
+}
+
+impl Movement {
+    /// Decide this frame's client command from perception and world geometry.
+    pub fn step(&mut self, input: &Input, geo: &impl Geometry) -> Motion {
+        let dt = input.dt.max(1e-4);
+        self.gauss_cd = (self.gauss_cd - dt).max(0.0);
+        self.lj_cd = (self.lj_cd - dt).max(0.0);
+
+        let mut m = Motion::default();
+        let to_dest = input.destination - input.pos;
+        let flat = Vec3::new(to_dest.x, to_dest.y, 0.0);
+        let dist = flat.length();
+        let dir = if dist > 1e-3 { flat / dist } else { Vec3::ZERO };
+        let vel_flat = Vec3::new(input.velocity.x, input.velocity.y, 0.0);
+        let speed = vel_flat.length();
+
+        // Track ground progress for unstuck.
+        let moved = (Vec3::new(input.pos.x, input.pos.y, 0.0)
+            - Vec3::new(self.last_pos.x, self.last_pos.y, 0.0))
+        .length();
+        self.last_pos = input.pos;
+        if input.on_ground
+            && input.threat.is_none()
+            && self.gauss_charge <= 0.0
+            && dist > 24.0
+            && moved < STUCK_SPEED * dt
+        {
+            self.stuck_t += dt;
+        } else {
+            self.stuck_t = 0.0;
+        }
+
+        if dist < 16.0 {
+            return m; // arrived
+        }
+
+        if input.on_ladder {
+            return self.ladder(input, dir, dist);
+        }
+
+        // Unstuck: reverse and wiggle sideways, jump after a while.
+        if self.stuck_t > STUCK_TIME {
+            let phase = (self.stuck_t / 0.35) as i32;
+            m.forward = -input.max_speed * 0.5;
+            m.side = if phase % 2 == 0 {
+                input.max_speed
+            } else {
+                -input.max_speed
+            };
+            m.buttons |= if m.side > 0.0 {
+                IN_MOVERIGHT
+            } else {
+                IN_MOVELEFT
+            };
+            m.buttons |= IN_BACK;
+            if self.stuck_t > 1.5 {
+                m.buttons |= IN_JUMP;
+            }
+            return m;
+        }
+
+        // Longjump machine runs to completion once armed.
+        if input.on_ground && self.lj == Lj::Armed {
+            // Frame 2 of the longjump: duck+jump while still running forward.
+            m.forward = input.max_speed;
+            m.buttons |= IN_FORWARD | IN_DUCK | IN_JUMP;
+            self.lj = Lj::Idle;
+            return m;
+        }
+
+        // Gauss secondary: hold the aim (the brain fires) until charged, then the
+        // release frame jumps into the recoil impulse.
+        if self.gauss_charge > 0.0 {
+            self.gauss_charge += dt;
+            m.aim = Some(self.gauss_aim);
+            if self.gauss_charge >= GAUSS_CHARGE_TIME {
+                self.gauss_charge = 0.0;
+                m.forward = input.max_speed; // leap into the released impulse
+                m.buttons |= IN_FORWARD | IN_JUMP;
+            }
+            // else: keep charging, hold position at the edge, aim stays Some
+            return m;
+        }
+
+        // Combat: circle-strafe around the threat, close in or back off by range.
+        if let Some(threat) = input.threat {
+            if self.dodge_dir == 0.0 {
+                self.dodge_dir = 1.0; // first combat frame: strafe right
+            }
+            let to_t = threat - input.pos;
+            let tdist = Vec3::new(to_t.x, to_t.y, 0.0).length();
+            if tdist < DODGE_RANGE && tdist > 1.0 {
+                self.dodge_t += dt;
+                if self.dodge_t >= DODGE_PERIOD {
+                    self.dodge_t -= DODGE_PERIOD;
+                    self.dodge_dir = -self.dodge_dir;
+                }
+                m.side = self.dodge_dir * input.max_speed;
+                m.buttons |= if m.side > 0.0 {
+                    IN_MOVERIGHT
+                } else {
+                    IN_MOVELEFT
+                };
+                m.forward = if tdist < 150.0 {
+                    -input.max_speed * 0.5
+                } else if tdist > 350.0 {
+                    input.max_speed * 0.5
+                } else {
+                    0.0
+                };
+                m.buttons |= if m.forward > 0.0 {
+                    IN_FORWARD
+                } else if m.forward < 0.0 {
+                    IN_BACK
+                } else {
+                    0
+                };
+                if input.on_ground && speed > 220.0 {
+                    // keep momentum while dodging: hop, bhop continues in air
+                    m.buttons |= IN_JUMP;
+                }
+                return m;
+            }
+        }
+
+        if input.on_ground {
+            self.ground(input, geo, dir, dist, speed, &mut m);
+        } else {
+            self.air(input, dir, speed, &mut m);
+        }
+        m
+    }
+
+    /// Ground steering with pit/hazard gating, longjump, Gauss jump and duck jump.
+    fn ground(
+        &mut self,
+        input: &Input,
+        geo: &impl Geometry,
+        dir: Vec3,
+        dist: f32,
+        speed: f32,
+        m: &mut Motion,
+    ) {
+        let probe = input.pos + dir * (speed * input.dt + PROBE_EXTRA);
+        // Hot floor ahead (within reaction distance): hold here, never walk into it.
+        if geo.hazardous(input.pos + dir * (speed * input.dt + HOT_LOOKAHEAD))
+            || geo.hazardous(probe)
+        {
+            return;
+        }
+
+        // Near-field pit check only: within braking/approach distance and not
+        // behind a wall. Distant pits must not stop the bot while it walks up.
+        let near = near_gap(geo, input.pos, dir, speed, input.dt, input.ducked);
+        if let Some((near_t, _edge)) = near {
+            // Far scan runs only once a real, close pit is confirmed.
+            if let Some((width, far)) = gap_info(geo, input.pos + dir * near_t, dir, input.ducked) {
+                // There is a pit (or hazard floor) directly on the way.
+                let can_lj =
+                    input.longjump && speed >= LONGJUMP_MIN_SPEED && width <= LONGJUMP_MAX_GAP;
+                let can_gauss = input.gauss_ready
+                    && self.gauss_cd <= 0.0
+                    && width <= GAUSS_MAX_GAP
+                    && width > LONGJUMP_MAX_GAP.min(speed * 1.1)
+                    && safe_gauss_landing(geo, input.pos, dir, input.ducked);
+
+                let far = far + dir * near_t;
+                if can_lj && far.z >= input.pos.z - PIT_DEPTH && !hazard_at(geo, far) {
+                    // Frame 1: duck only, keep running. Frame 2 (machine below): duck+jump.
+                    self.lj = Lj::Armed;
+                    m.forward = input.max_speed;
+                    m.buttons |= IN_FORWARD | IN_DUCK;
+                    return;
+                }
+                if can_gauss && !hazard_at(geo, far) && far.z > input.pos.z - 400.0 {
+                    // Charge the secondary aimed at the floor behind/below; the recoil
+                    // release pushes us forward+up across the gap. The brain sees
+                    // Motion.aim and owns the fire bits.
+                    self.gauss_cd = GAUSS_COOLDOWN;
+                    self.gauss_charge = input.dt.max(1e-4);
+                    self.gauss_aim = input.pos - dir * 80.0 - Vec3::Z * 56.0;
+                    m.aim = Some(self.gauss_aim);
+                    return;
+                }
+            }
+            // Unsafe gap: hold position at the edge (not "stuck": we chose to).
+            // If we hold too long, sidestep along the edge toward whichever
+            // side is safe instead of standing there forever.
+            self.stuck_t = 0.0;
+            self.edge_t += input.dt.max(1e-4);
+            if self.edge_t >= EDGE_HOLD {
+                if self.edge_dir == 0.0 {
+                    self.edge_dir = if edge_side_clear(geo, input.pos, dir, input.ducked) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                }
+                let (f, s) = body_move(
+                    Vec3::new(-dir.z, dir.x, 0.0) * self.edge_dir,
+                    input.yaw,
+                    input.max_speed * 0.5,
+                );
+                m.forward = f;
+                m.side = s;
+                m.buttons |= if s > 0.0 {
+                    IN_MOVERIGHT
+                } else if s < 0.0 {
+                    IN_MOVELEFT
+                } else {
+                    0
+                };
+                if f > 0.0 {
+                    m.buttons |= IN_FORWARD;
+                }
+            }
+            return;
+        }
+        self.edge_t = 0.0;
+        self.edge_dir = 0.0;
+
+        // Frequent longjump on long, flat, safe ground at high speed.
+        if input.longjump
+            && self.lj_cd <= 0.0
+            && speed >= LONGJUMP_MIN_SPEED
+            && dist > FLAT_LJ_MIN_DIST
+            && flat_runway(geo, input.pos, dir, input.ducked)
+        {
+            self.lj = Lj::Armed;
+            self.lj_cd = LJ_COOLDOWN;
+            m.forward = input.max_speed;
+            m.buttons |= IN_FORWARD | IN_DUCK;
+            return;
+        }
+
+        // Ledge climb: blocked ahead and the destination sits just above us.
+        let head = geo.hull(input.pos, input.pos + dir * 32.0, input.ducked);
+        let rise = input.destination.z - input.pos.z;
+        if head.fraction < 0.4 && rise > 40.0 && rise < 100.0 && dist < 120.0 {
+            m.forward = input.max_speed;
+            m.buttons |= IN_FORWARD | IN_JUMP | IN_DUCK;
+            return;
+        }
+
+        // Plain steering toward the destination.
+        let (f, s) = body_move(dir, input.yaw, input.max_speed);
+        m.forward = f;
+        m.side = s;
+        m.buttons |= if f > 0.0 {
+            IN_FORWARD
+        } else if f < 0.0 {
+            IN_BACK
+        } else {
+            0
+        };
+        m.buttons |= if s > 0.0 {
+            IN_MOVERIGHT
+        } else if s < 0.0 {
+            IN_MOVELEFT
+        } else {
+            0
+        };
+        // Bhop: hop immediately on landing while running a long way.
+        if speed > 220.0 && dist > 250.0 {
+            m.buttons |= IN_JUMP;
+        }
+    }
+
+    /// Air control: zero forward, sidestep toward the side of the target to gain speed.
+    fn air(&self, input: &Input, dir: Vec3, speed: f32, m: &mut Motion) {
+        let (f, s) = body_move(dir, input.yaw, input.max_speed);
+        m.side = if speed > 150.0 {
+            s.signum() * input.max_speed
+        } else {
+            s
+        };
+        m.forward = if speed > 150.0 { 0.0 } else { f };
+        m.buttons |= if m.side > 0.0 {
+            IN_MOVERIGHT
+        } else if m.side < 0.0 {
+            IN_MOVELEFT
+        } else {
+            0
+        };
+        m.buttons |= if m.forward > 0.0 { IN_FORWARD } else { 0 };
+    }
+
+    /// Ladder climbing: push toward the wall, upmove by target height, jump off at the top.
+    fn ladder(&self, input: &Input, dir: Vec3, dist: f32) -> Motion {
+        let mut m = Motion::default();
+        let (f, s) = body_move(dir, input.yaw, input.max_speed);
+        m.forward = f;
+        m.side = s;
+        m.buttons |= IN_FORWARD;
+        m.up = if input.destination.z > input.pos.z + 8.0 {
+            input.max_speed
+        } else if input.destination.z < input.pos.z - 8.0 {
+            -input.max_speed
+        } else {
+            0.0
+        };
+        if dist < 40.0 && input.destination.z - input.pos.z <= 16.0 {
+            m.buttons |= IN_JUMP; // reached the ladder top: mount the ledge
+        }
+        m
+    }
+}
+
+/// World direction -> body-frame moves for the given yaw (degrees).
+fn body_move(dir: Vec3, yaw_deg: f32, max_speed: f32) -> (f32, f32) {
+    let (sin, cos) = yaw_deg.to_radians().sin_cos();
+    let fw = Vec3::new(cos, sin, 0.0);
+    let rt = Vec3::new(sin, -cos, 0.0); // +side is right
+    (dir.dot(fw) * max_speed, dir.dot(rt) * max_speed)
+}
+
+/// Nearby pit detection, within the braking/approach distance for the current
+/// speed. Returns `(distance to the pit edge, edge sample point)`.
+/// Never looks through walls: the head-hull path to each sample must be clear.
+fn near_gap(
+    geo: &impl Geometry,
+    from: Vec3,
+    dir: Vec3,
+    speed: f32,
+    dt: f32,
+    duck: bool,
+) -> Option<(f32, Vec3)> {
+    // Distance we can actually brake/react over: this frame's travel plus the
+    // stop distance (~56 at a walk, up to 80 at max speed).
+    let reach = (speed * dt + PROBE_EXTRA + HOT_LOOKAHEAD).min(80.0);
+    let mut t = 16.0;
+    while t <= reach {
+        let p = from + dir * t;
+        if !path_clear(geo, from, p, duck) {
+            return None; // a wall cuts the path before this sample: not a pit
+        }
+        if pit_at(geo, p, duck) {
+            return Some((t, p));
+        }
+        t += GAP_STEP;
+    }
+    None
+}
+
+/// Hull trace along the body path; a blocked or start-solid path is not clear.
+fn path_clear(geo: &impl Geometry, from: Vec3, to: Vec3, duck: bool) -> bool {
+    let t = geo.hull(from + Vec3::Z * 36.0, to + Vec3::Z * 36.0, duck);
+    t.fraction >= 1.0 && !t.start_solid
+}
+
+/// One hull step sideways along the gap edge; picks the safe side to slide to.
+/// shortcut: if both edge sides are pitted (a bridge top) it falls back to
+/// the unchecked -x side, rare in HLDM maps
+fn edge_side_clear(geo: &impl Geometry, pos: Vec3, dir: Vec3, duck: bool) -> bool {
+    let right = Vec3::new(-dir.z, dir.x, 0.0);
+    let step = pos + right * 48.0;
+    path_clear(geo, pos, step, duck) && !pit_at(geo, step, duck)
+}
+
+/// Scan forward from `from` along `dir`; returns `(gap width, far landing)` if a pit starts ahead.
+fn gap_info(geo: &impl Geometry, from: Vec3, dir: Vec3, duck: bool) -> Option<(f32, Vec3)> {
+    let mut pit_start = None;
+    let mut t = 16.0;
+    while t <= GAP_SCAN {
+        let p = from + dir * t;
+        if pit_at(geo, p, duck) {
+            if pit_start.is_none() {
+                pit_start = Some(t);
+            }
+        } else if let Some(s) = pit_start {
+            let far = landing(geo, from + dir * (t + 2.0), duck);
+            return Some((t - s, far));
+        }
+        t += GAP_STEP;
+    }
+    if pit_start.is_some() {
+        // Pit runs past the horizon of the scan: uncrossable, hold position.
+        return Some((f32::INFINITY, from));
+    }
+    None
+}
+
+/// True when the floor under `p` is missing or far below: a pit edge.
+fn pit_at(geo: &impl Geometry, p: Vec3, duck: bool) -> bool {
+    // Standable ground slightly above (a step or low ledge) is not a pit.
+    // shortcut: ignores pits under very low ceilings, rare in HLDM maps
+    let up = geo.hull(p + Vec3::Z * 18.0, p + Vec3::Z * 82.0, duck);
+    if up.fraction < 1.0 {
+        return false;
+    }
+    let t = geo.hull(
+        p + Vec3::Z * 18.0,
+        p + Vec3::Z * 18.0 - Vec3::Z * 128.0,
+        duck,
+    );
+    if t.fraction >= 1.0 {
+        return true; // no floor within 128 units below
+    }
+    (p.z - t.end.z) > PIT_DEPTH
+}
+
+/// Floor point under `p` (or `p` itself if no floor found nearby).
+fn landing(geo: &impl Geometry, p: Vec3, duck: bool) -> Vec3 {
+    let t = geo.hull(
+        p + Vec3::Z * 18.0,
+        p + Vec3::Z * 18.0 - Vec3::Z * 128.0,
+        duck,
+    );
+    if t.fraction < 1.0 { t.end } else { p }
+}
+
+/// Long, straight, pit-free and hazard-free runway: safe place for a flat longjump.
+fn flat_runway(geo: &impl Geometry, from: Vec3, dir: Vec3, duck: bool) -> bool {
+    let head = geo.hull(
+        from + Vec3::Z * 36.0,
+        from + Vec3::Z * 36.0 + dir * FLAT_RUNWAY,
+        duck,
+    );
+    if head.fraction < 0.95 {
+        return false; // a wall cuts the run-up short
+    }
+    let mut t = 24.0;
+    while t <= FLAT_RUNWAY {
+        let p = from + dir * t;
+        if pit_at(geo, p, duck) || geo.hazardous(p) {
+            return false;
+        }
+        t += 16.0;
+    }
+    true
+}
+
+/// A floor worth standing on but too hot to land on.
+fn hazard_at(geo: &impl Geometry, p: Vec3) -> bool {
+    geo.hazardous(p - Vec3::Z * 4.0) || geo.hazardous(p + Vec3::Z * 4.0)
+}
+
+/// Simulate a Gauss-jump arc and check it ends on safe, reachable floor.
+fn safe_gauss_landing(geo: &impl Geometry, from: Vec3, dir: Vec3, duck: bool) -> bool {
+    let mut p = from + Vec3::Z * 8.0;
+    let mut v = dir * GAUSS_HBOOST + Vec3::Z * GAUSS_VBOOST;
+    let dt = 0.05;
+    for _ in 0..32 {
+        let next = p + v * dt;
+        let t = geo.hull(p, next, duck);
+        if t.fraction < 1.0 && t.start_solid {
+            return false; // launched into a wall
+        }
+        p = if t.fraction < 1.0 { t.end } else { next };
+        v.z -= GRAVITY * dt;
+        if v.z < 0.0 {
+            let down = geo.hull(p, p - Vec3::Z * 160.0, duck);
+            if down.fraction < 1.0 {
+                let land = down.end;
+                return !geo.hazardous(land - Vec3::Z * 4.0)
+                    && !geo.hazardous(land + Vec3::Z * 4.0)
+                    && land.z > from.z - 400.0;
+            }
+        }
+    }
+    false // never found floor: an abyss
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combat::{IN_ATTACK, IN_ATTACK2};
+    use crate::world::Trace;
+
+    /// 1D (x/z) test world: floor strips, optional wall, hazard strips.
+    struct Mock {
+        floors: Vec<(f32, f32, f32)>, // x0, x1, z
+        walls: Vec<(f32, f32, f32)>,  // x, z0, z1
+        hazards: Vec<(f32, f32)>,     // x0, x1 (on floor)
+    }
+
+    impl Mock {
+        fn flat() -> Self {
+            Self {
+                floors: vec![(-2000.0, 2000.0, 0.0)],
+                walls: vec![],
+                hazards: vec![],
+            }
+        }
+        fn gap(lo: f32, hi: f32) -> Self {
+            Self {
+                floors: vec![(-2000.0, lo, 0.0), (hi, 3000.0, 0.0)],
+                walls: vec![],
+                hazards: vec![],
+            }
+        }
+        fn solid(&self, p: Vec3) -> bool {
+            self.floors
+                .iter()
+                .any(|&(x0, x1, z)| p.x >= x0 && p.x <= x1 && p.z <= z + 0.5 && p.z > z - 8.0)
+                || self
+                    .walls
+                    .iter()
+                    .any(|&(x, z0, z1)| (p.x - x).abs() < 4.0 && p.z >= z0 && p.z <= z1)
+        }
+    }
+
+    impl Geometry for Mock {
+        fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.hull(from, to, false)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            let steps = 256;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let p = from.lerp(to, t);
+                if self.solid(p) {
+                    let z = self
+                        .floors
+                        .iter()
+                        .find(|&&(x0, x1, z)| p.x >= x0 && p.x <= x1 && p.z <= z + 0.5)
+                        .map(|&(_, _, z)| z)
+                        .unwrap_or(p.z);
+                    return Trace {
+                        fraction: t,
+                        end: Vec3::new(p.x, p.y, z),
+                        normal: Vec3::Z,
+                        start_solid: false,
+                        all_solid: false,
+                        hit: 0,
+                    };
+                }
+            }
+            Trace {
+                fraction: 1.0,
+                end: to,
+                normal: Vec3::Z,
+                start_solid: false,
+                all_solid: false,
+                hit: -1,
+            }
+        }
+        fn hazardous(&self, p: Vec3) -> bool {
+            self.hazards.iter().any(|&(x0, x1)| p.x >= x0 && p.x <= x1)
+        }
+    }
+
+    fn input(pos: Vec3, vel: Vec3, dest: Vec3, yaw: f32) -> Input {
+        Input {
+            pos,
+            velocity: vel,
+            yaw,
+            destination: dest,
+            ..Input::default()
+        }
+    }
+
+    fn has(m: &Motion, bit: u16) -> bool {
+        m.buttons & bit != 0
+    }
+
+    #[test]
+    fn longjump_duck_then_jump_two_frames() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        let m1 = mv.step(&inp, &geo);
+        assert!(
+            has(&m1, IN_DUCK) && !has(&m1, IN_JUMP),
+            "frame 1 must duck only"
+        );
+        inp.pos += Vec3::new(300.0 * inp.dt, 0.0, 0.0);
+        let m2 = mv.step(&inp, &geo);
+        assert!(
+            has(&m2, IN_DUCK) && has(&m2, IN_JUMP),
+            "frame 2 must duck+jump"
+        );
+        assert!(has(&m2, IN_FORWARD));
+    }
+
+    #[test]
+    fn no_longjump_module_holds_at_edge() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP) && !has(&m, IN_DUCK));
+        assert_eq!(m.forward, 0.0, "unsafe gap without the module: hold");
+    }
+
+    #[test]
+    fn slow_bot_without_module_does_not_cross() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        inp.velocity = Vec3::new(100.0, 0.0, 0.0); // too slow for a longjump
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP), "insufficient run-up: no jump");
+    }
+
+    #[test]
+    fn bhop_hops_while_running_far() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(has(&m, IN_JUMP), "bhop on ground frame");
+        assert!(has(&m, IN_FORWARD));
+    }
+
+    #[test]
+    fn short_stroll_does_not_hop() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(120.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_JUMP));
+    }
+
+    #[test]
+    fn air_strafe_steers_toward_target() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        // Moving +x, target to the +y side: strafe left (negative side).
+        let inp = Input {
+            on_ground: false,
+            ..input(
+                Vec3::new(0.0, 0.0, 40.0),
+                Vec3::new(300.0, 0.0, 0.0),
+                Vec3::new(500.0, 200.0, 0.0),
+                0.0,
+            )
+        };
+        let m = mv.step(&inp, &geo);
+        assert!(
+            m.side < 0.0,
+            "side {:.0} must pull velocity toward +y target",
+            m.side
+        );
+        assert_eq!(m.forward, 0.0, "pure sidestep gains speed in air");
+        assert!(has(&m, IN_MOVELEFT));
+    }
+
+    #[test]
+    fn dodge_strafes_and_flips() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.threat = Some(Vec3::new(250.0, 0.0, 0.0));
+        let m1 = mv.step(&inp, &geo);
+        assert!(m1.side != 0.0, "combat means circle strafe");
+        inp.dt = DODGE_PERIOD + 0.01; // one full dodge period later
+        let m2 = mv.step(&inp, &geo);
+        assert_eq!(
+            m1.side.signum(),
+            -m2.side.signum(),
+            "strafe direction flips"
+        );
+    }
+
+    #[test]
+    fn lava_on_path_stops_the_bot() {
+        let geo = Mock {
+            hazards: vec![(200.0, 300.0)],
+            ..Mock::flat()
+        };
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(150.0, 0.0, 0.0),
+            Vec3::new(250.0, 0.0, 0.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert_eq!(m.forward, 0.0, "hazard ahead: hold, never walk in");
+        assert!(!has(&m, IN_JUMP));
+    }
+
+    #[test]
+    fn ladder_climbs_up_and_jumps_off_top() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(30.0, 0.0, 100.0),
+            0.0,
+        );
+        inp.on_ladder = true;
+        let m = mv.step(&inp, &geo);
+        assert!(m.up > 0.0 && m.forward > 0.0, "climb up, push into ladder");
+        assert!(!has(&m, IN_JUMP));
+        let mut top = input(
+            Vec3::new(0.0, 0.0, 96.0),
+            Vec3::ZERO,
+            Vec3::new(30.0, 0.0, 100.0),
+            0.0,
+        );
+        top.on_ladder = true;
+        let m = mv.step(&top, &geo);
+        assert!(has(&m, IN_JUMP), "jump off at the ladder top");
+    }
+
+    #[test]
+    fn duck_jump_mounts_a_ledge() {
+        let geo = Mock {
+            floors: vec![(-2000.0, 500.0, 0.0), (500.0, 2000.0, 60.0)],
+            walls: vec![(500.0, 0.0, 60.0)],
+            hazards: vec![],
+        };
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(470.0, 0.0, 0.0),
+            Vec3::new(50.0, 0.0, 0.0),
+            Vec3::new(520.0, 0.0, 60.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(
+            has(&m, IN_JUMP) && has(&m, IN_DUCK),
+            "duck jump for a low ledge"
+        );
+    }
+
+    #[test]
+    fn gauss_jump_charges_secondary_then_releases() {
+        let geo = Mock::gap(100.0, 700.0); // too wide for a longjump
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(1000.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        let m1 = mv.step(&inp, &geo);
+        assert!(!has(&m1, IN_JUMP), "charge frame: no jump yet");
+        let aim = m1.aim.expect("gauss jump needs an aim point");
+        assert!(
+            aim.x < inp.pos.x - 40.0 && aim.z < inp.pos.z,
+            "aim behind and below for recoil thrust"
+        );
+        assert!(
+            !has(&m1, IN_ATTACK) && !has(&m1, IN_ATTACK2),
+            "movement never emits fire bits"
+        );
+        let mut released = false;
+        for _ in 0..48 {
+            let m = mv.step(&inp, &geo);
+            if has(&m, IN_JUMP) {
+                released = true;
+                assert!(m.aim.is_some(), "release frame keeps the aim point");
+                assert!(
+                    !has(&m, IN_ATTACK) && !has(&m, IN_ATTACK2),
+                    "no fire bits from movement"
+                );
+                break;
+            }
+            assert!(m.aim.is_some(), "still charging: aim held");
+        }
+        assert!(released, "jump must come only on the release frame");
+        // Cooldown: no immediate refire.
+        let m2 = mv.step(&inp, &geo);
+        assert!(m2.aim.is_none() && !has(&m2, IN_JUMP), "gauss on cooldown");
+    }
+
+    #[test]
+    fn flat_longjump_on_open_ground() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(320.0, 0.0, 0.0),
+            Vec3::new(700.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        let m1 = mv.step(&inp, &geo);
+        assert!(
+            has(&m1, IN_DUCK) && !has(&m1, IN_JUMP),
+            "long flat run: frame 1 ducks"
+        );
+        inp.pos.x += 320.0 * inp.dt;
+        let m2 = mv.step(&inp, &geo);
+        assert!(has(&m2, IN_DUCK) && has(&m2, IN_JUMP), "frame 2: duck+jump");
+    }
+
+    #[test]
+    fn flat_longjump_needs_module_and_300_speed() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(320.0, 0.0, 0.0),
+            Vec3::new(700.0, 0.0, 0.0),
+            0.0,
+        );
+        let no_module = mv.step(&inp, &geo);
+        assert!(
+            !has(&no_module, IN_DUCK),
+            "no longjump module: plain run/bhop"
+        );
+        inp.longjump = true;
+        inp.velocity = Vec3::new(290.0, 0.0, 0.0);
+        let slow = mv.step(&inp, &geo);
+        assert!(!has(&slow, IN_DUCK), "below 300 u/s: no longjump");
+    }
+
+    #[test]
+    fn flat_longjump_has_a_cooldown() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(320.0, 0.0, 0.0),
+            Vec3::new(700.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        let _ = mv.step(&inp, &geo); // arm
+        inp.pos.x += 320.0 * inp.dt;
+        let _ = mv.step(&inp, &geo); // duck+jump
+        inp.on_ground = false;
+        for _ in 0..10 {
+            let _ = mv.step(&inp, &geo); // airborne
+        }
+        inp.on_ground = true;
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_DUCK), "longjump just used: cooldown holds");
+    }
+
+    #[test]
+    fn flat_longjump_needs_a_clear_runway() {
+        let geo = Mock {
+            floors: vec![(-2000.0, 2000.0, 0.0)],
+            walls: vec![(300.0, 0.0, 72.0)], // wall cuts the run-up short
+            hazards: vec![],
+        };
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(320.0, 0.0, 0.0),
+            Vec3::new(700.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_DUCK), "no room for the run-up: no longjump");
+    }
+
+    #[test]
+    fn no_gauss_into_an_abyss() {
+        let geo = Mock {
+            floors: vec![(-2000.0, 100.0, 0.0)],
+            walls: vec![],
+            hazards: vec![],
+        }; // nothing beyond
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(1000.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.gauss_ready = true;
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_ATTACK), "no safe landing: no gauss");
+        assert_eq!(m.forward, 0.0);
+    }
+
+    #[test]
+    fn longjump_preferred_over_gauss_when_possible() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let mut inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        inp.longjump = true;
+        inp.gauss_ready = true;
+        let m = mv.step(&inp, &geo);
+        assert!(!has(&m, IN_ATTACK), "longjump is cheaper than gauss");
+        assert!(has(&m, IN_DUCK));
+    }
+
+    #[test]
+    fn unstuck_wiggles_then_jumps() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(400.0, 0.0, 0.0),
+            0.0,
+        );
+        for _ in 0..120 {
+            mv.step(&inp, &geo); // bot never moves: stuck timer accrues past 1.5 s
+        }
+        let m = mv.step(&inp, &geo);
+        assert!(
+            has(&m, IN_BACK) && m.side != 0.0,
+            "reverse and wiggle when stuck"
+        );
+        assert!(has(&m, IN_JUMP), "jump after prolonged stuck");
+    }
+
+    #[test]
+    fn distant_pit_does_not_stop_walking() {
+        let geo = Mock::gap(400.0, 500.0);
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(280.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(m.forward > 0.0, "pit 400 u away must not gate walking");
+        assert!(has(&m, IN_FORWARD));
+    }
+
+    #[test]
+    fn wall_ahead_is_not_a_pit() {
+        let geo = Mock {
+            floors: vec![(-2000.0, 2000.0, 0.0)],
+            walls: vec![(100.0, 0.0, 72.0)],
+            hazards: vec![],
+        };
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(50.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert!(
+            !has(&m, IN_DUCK) && !has(&m, IN_JUMP),
+            "wall must not be mistaken for a gap to jump"
+        );
+    }
+
+    #[test]
+    fn holding_at_edge_long_picks_a_side_route() {
+        let geo = Mock::gap(100.0, 400.0);
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(300.0, 0.0, 0.0),
+            Vec3::new(800.0, 0.0, 0.0),
+            0.0,
+        );
+        let m1 = mv.step(&inp, &geo);
+        assert_eq!(m1.forward, 0.0, "unsafe gap: hold at the edge first");
+        for _ in 0..100 {
+            let m = mv.step(&inp, &geo);
+            if m.side != 0.0 {
+                assert!(has(&m, IN_MOVELEFT) || has(&m, IN_MOVERIGHT));
+                return;
+            }
+        }
+        panic!("holding at the edge too long must slide sideways");
+    }
+
+    #[test]
+    fn arrived_bot_is_idle() {
+        let geo = Mock::flat();
+        let mut mv = Movement::default();
+        let inp = input(
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::new(104.0, 0.0, 0.0),
+            0.0,
+        );
+        let m = mv.step(&inp, &geo);
+        assert_eq!(m.buttons, 0);
+        assert_eq!(m.forward, 0.0);
+    }
+}

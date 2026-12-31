@@ -1,0 +1,113 @@
+<p align="center"><img src="docs/hero.svg" width="100%" alt="ParaVibe — Vibecoded parabots"></p>
+
+<p align="center"><b>Half-Life Deathmatch</b> · GoldSrc / Metamod · Rust 2024 · Linux i686</p>
+<p align="center"><a href="#play">Install</a> · <a href="#meet-the-roster">Personalities</a> · <a href="#inside-a-match">Gameplay</a> · <a href="#server-console">Commands</a> · <a href="#development">Development</a></p>
+
+**ParaVibe** gives the first player on an empty Half-Life server someone to fight. The moment another human joins, the bots leave. No client mod, model download, API key or inference server required.
+
+```text
+[42] GPT-5.2-Codex: На сервере кто-то есть. Деплой пошёл.
+[42] Claude Opus 4.5: Извините за вторжение на сервер.
+```
+
+The names are a joke. The decisions are local game AI. Each character has its own aim, aggression, senses, chat frequency, player model and Russian dialogue.
+
+> **Experimental.** Target: stock `valve` deathmatch on 32-bit Linux HLDS. Start on a test server. Other GoldSrc mods, team modes, Xash3D and Windows are not supported targets. This is a Rust reimplementation inspired by Parabot, not a binary-compatible upgrade to its map files or configuration.
+
+## Play
+
+Build with Docker and BuildKit from the project root:
+
+```sh
+docker build --output type=local,dest=dist .
+```
+
+1. Stop HLDS. Back up `valve/addons/metamod/plugins.ini` and any previous bot plugin directory.
+2. Create `valve/addons/paravibe/`. Copy `dist/paravibe.so` and the entire `config/` directory into it. Give the server write access to the plugin directory for learned maps.
+3. Disable the old Parabot entry. Add **one** line to Metamod's `plugins.ini`:
+
+   ```ini
+   linux addons/paravibe/paravibe.so
+   ```
+
+4. Start a deathmatch map. Run `meta list` and `pb_status` in the server console. With nobody connected, an empty server is the expected result.
+
+To roll back, stop HLDS, restore the previous plugin list and restart. ParaVibe uses its own directory and does not need to replace the game DLL.
+
+### Solo policy
+
+| Human players | Owned bots |
+| :-- | :-- |
+| 0 | None |
+| 1 | Join one at a time, up to three by default |
+| 2 or more | Leave the match |
+
+HLTV and other plugins' fake clients occupy slots but do not count as humans. One free slot is reserved by default: a four-slot server with a single human can fit **two** ParaVibe bots. The policy never kicks unrelated clients.
+
+Tune the count, reserved slots, seed and chat switch in [`paravibe.toml`](config/paravibe.toml). Profile values are on a **1–10** scale in [`characters.cfg`](config/characters.cfg).
+
+## Meet the roster
+
+| Squad | Characters |
+| :-- | :-- |
+| OpenAI | GPT-5.2 · GPT-5.2-Codex · GPT-3.5 Turbo · o3-mini |
+| Anthropic | Claude Opus 4.5 · Claude Sonnet 4.5 · Claude Haiku 4.5 |
+| Google & xAI | Gemini 3 Pro · Gemini 3 Flash · Grok 4.1 |
+| DeepSeek, Qwen, Z.ai & Moonshot | DeepSeek V3.2 · DeepSeek R1 · Qwen3 Max · GLM-4.7 · Kimi K2 Thinking |
+| Mistral, Meta & NVIDIA | Mistral Large 3 · Llama 4 Maverick · Nemotron 3 Nano |
+| Russian models | GigaChat 2 Max · YandexGPT 5 Pro |
+
+Twenty characters in total, with 2341 dialogue lines across the dictionaries.
+
+The [dictionaries](config/personalities) include strong language. Disable chat for a family-friendly server. Filenames omit the `[42] ` prefix. Keep the files in UTF-8, one alternative per line:
+
+```text
+@REPLY "привет"
+Привет, %s. Ты опять на Crossfire?
+
+@GOT_WEAPON
+Нашёл %w. Сейчас проверим.
+```
+
+`@JOINED_SERVER`, `@KILLED_PLAYER`, `@GOT_KILLED`, `@GOT_WEAPON` and `@REPLY_UNKNOWN` cover game events and fallback replies. `@KILLED_MODEL "Grok 4.1"` adds a line for killing that character; `@REPLY_MODEL "GPT-5.2" "план"` adds a targeted reply to it. `%s` names the other player; `%w` names the weapon. Address a bot with or without the clan tag. Typing delays, a shared cooldown, repeat suppression and a conversation limit keep bots from taking over chat. `pb_reloadchat` loads replacements as a set: an invalid file leaves the previous set active.
+
+## Inside a match
+
+| System | What the player should notice |
+| :-- | :-- |
+| [Perception](src/perception.rs) | Field of view and sight traces gate visual contact. Sounds, last sightings and frequently visited places guide a search after contact breaks. |
+| [Decisions](src/strategy.rs) | A bot weighs fighting, retreating, investigating and finding equipment. Short commitments keep it from reversing direction every frame. |
+| [Map learning](src/navigation.rs) | Observed movement builds a route graph. A* considers damage, required equipment and blocked paths. Bots explore when a route is missing and rotate away from overused positions. |
+| Resource control | Seek batteries and chargers up to 100 armor, recover health, find the Long Jump module, track weapon and ammo pickups and their expected return. |
+| [Movement](src/movement.rs) | Duck jumps, Long Jump, bunny hopping, air control, combat strafing, ladders, checks for hazardous landings and recovery when stuck. Actual speed depends on server physics. |
+| [Combat](src/combat.rs) | Reaction time, bounded turning speed, range and ammo affect firing and weapon selection. Projectile aim accounts for travel time. |
+| [Tau Cannon](src/gauss.rs) | Predict from recent observations, not a hidden enemy's live coordinates. Estimate wall thickness with opposing traces, reject risky angles and nearby impacts, remember successful shots. The game DLL decides whether a shot actually penetrates. |
+
+## Server console
+
+| Command | Purpose |
+| :-- | :-- |
+| `pb_status` · `pb_stats` | Inspect the plugin, population and runtime counters |
+| `pb_list` | List connected bots and their scores |
+| `pb_add` · `pb_kick` | Manage bots within the solo policy |
+| `pb_reload` · `pb_reloadchat` | Reload configuration or just the dictionaries |
+| `pb_nav_stats` · `pb_nav_save` | Inspect or persist learned routes |
+| `pb_debug` | Toggle diagnostic output |
+
+## Development
+
+```sh
+cargo test --locked
+cargo test --locked simulation
+cargo test --locked --lib bench_duel -- --ignored --nocapture
+```
+
+The [Metamod callbacks](src/plugin.rs) and [engine adapter](src/engine.rs) translate GoldSrc state into [owned snapshots](src/world.rs). The [server](src/server.rs) manages client lifetimes and map changes. The [brain](src/brain.rs) turns observations into view angles, movement, buttons and weapon selections. The [simulator](src/simulation.rs) exercises decisions without loading the game.
+
+For a release check, use the real engine as well: join alone, wait for the roster, connect a second player, disconnect, change maps and repeat. Verify chat delivery, death and respawn, a failed dictionary reload and the absence of leftover clients. A passing simulation cannot validate Metamod ABI or game physics.
+
+## Credits
+
+Inspired by [Parabot](https://github.com/nekonomicon/Parabot) by Tobias Heimann, Bots United, Andrey Akhmichin and contributors. See the [original documentation and credits](https://github.com/nekonomicon/Parabot/blob/dd76df965d997142cf569155e7f22f71ed5d591a/addons/parabot/Readme.txt). Thanks to [FWGS](https://github.com/FWGS/xash3d-ffi) for the Rust FFI bindings and to the Metamod community.
+
+No Valve game data, server binaries or model weights are included. Character names are parody references; this project is not affiliated with the referenced providers.
