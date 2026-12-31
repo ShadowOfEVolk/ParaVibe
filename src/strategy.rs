@@ -384,6 +384,12 @@ impl Strategy {
             });
         }
 
+        // An armed bot with a fresh or ongoing investigation heads into the
+        // likely fight: ordinary loot and learned sites step aside so a
+        // rescore never reverses it toward an idle goal. Urgent health,
+        // urgent gear and a visible threat still win.
+        let hunt_first = invest.is_some() && me.weapons != 0;
+
         // An active perch hold is kept for the whole hold window despite
         // rescoring; a threat, a heal need or a fresh contact bypass it at
         // once (combat never freezes).
@@ -409,19 +415,23 @@ impl Strategy {
 
         // 3. Fetch: heal / gear / armor / ammo by utility.
         if let Some(c) = self.best_item(me, items, profile, now, geo, &w) {
-            cands[2] = Some(c);
+            if !hunt_first || c.urgent {
+                cands[2] = Some(c);
+            }
         }
 
         // 4. Learned firing/ambush site from our own observed fights.
-        if let Some((pos, sc)) = self.experience.best(me, profile, items, geo) {
-            if !self.recamping(pos, now) {
-                cands[3] = Some(Cand {
-                    score: sc * w.learned / 100.0,
-                    purpose: Purpose::Learned,
-                    dest: pos,
-                    intent: "position",
-                    urgent: false,
-                });
+        if !hunt_first {
+            if let Some((pos, sc)) = self.experience.best(me, profile, items, geo) {
+                if !self.recamping(pos, now) {
+                    cands[3] = Some(Cand {
+                        score: sc * w.learned / 100.0,
+                        purpose: Purpose::Learned,
+                        dest: pos,
+                        intent: "position",
+                        urgent: false,
+                    });
+                }
             }
         }
 
@@ -473,7 +483,10 @@ impl Strategy {
             let center = self.rotate.map_or(Vec3::ZERO, |(c, _, _)| c);
             for slot in &mut cands {
                 if let Some(c) = slot {
-                    if !c.urgent && c.dest.distance(center) < ROOM_RADIUS {
+                    let pursuit = c.purpose == Purpose::Investigate
+                        && hunt_first
+                        && (invest_goal.is_some() || self.experience.activity(c.dest, now) > 0.15);
+                    if !c.urgent && !pursuit && c.dest.distance(center) < ROOM_RADIUS {
                         *slot = None;
                     }
                 }
@@ -1991,5 +2004,124 @@ mod tests {
             "after the rotate the fresh contact is credible again"
         );
         assert_eq!(s.intent(), "hunt");
+    }
+
+    fn armed() -> Player {
+        Player {
+            health: 100.0,
+            armor: 100.0,
+            longjump: true,
+            weapons: 1 << GAUSS_BIT,
+            ammo: {
+                let mut a = [0; 32];
+                a[GAUSS_AMMO_SLOT] = 50;
+                a
+            },
+            ..me()
+        }
+    }
+
+    #[test]
+    fn armed_hunt_keeps_advancing_through_rescoring_then_times_out() {
+        let mut s = Strategy::default();
+        let m = armed();
+        let search = Vec3::new(400.0, 300.0, 0.0);
+        assert_eq!(
+            s.choose(&m, None, Some(search), &[], &profile(), 1.0, &open())
+                .unwrap(),
+            search
+        );
+        // Past the commit window: a worthwhile weapon behind the bot must
+        // not reverse the march into the likely fight.
+        let loot = [item(2, "weapon_9mmAR", Vec3::new(-300.0, 0.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&m, None, Some(search), &loot, &profile(), 10.0, &open())
+                .unwrap(),
+            search,
+            "ordinary loot must not pull an armed hunter back"
+        );
+        assert_eq!(s.intent(), "hunt");
+        // Budget spent: the check concludes and the same contact is not
+        // re-investigated (no blind reset of the checked memory).
+        let arrived = Player {
+            pos: search,
+            ..armed()
+        };
+        assert!(
+            s.choose(&arrived, None, Some(search), &[], &profile(), 14.0, &open())
+                .is_none(),
+            "a checked contact must not restart the investigation"
+        );
+        // Investigation over: the same loot attracts again.
+        assert_eq!(
+            s.choose(&m, None, None, &loot, &profile(), 14.5, &open())
+                .unwrap(),
+            loot[0].pos
+        );
+    }
+
+    #[test]
+    fn armed_hunt_yields_to_urgent_heal_and_visible_threat() {
+        let mut s = Strategy::default();
+        let search = Vec3::new(400.0, 0.0, 0.0);
+        // Urgent health wins over the march.
+        let mut hurt = armed();
+        hurt.health = 30.0;
+        let kit = [item(3, "item_healthkit", Vec3::new(-400.0, 0.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&hurt, None, Some(search), &kit, &profile(), 1.0, &open())
+                .unwrap(),
+            Vec3::new(-400.0, 0.0, 0.0)
+        );
+        assert_eq!(s.intent(), "heal");
+        // Urgent gear (a dry gauss) wins too.
+        let mut dry = armed();
+        dry.ammo[GAUSS_AMMO_SLOT] = 2;
+        let clip = [item(4, "ammo_gaussclip", Vec3::new(-200.0, 0.0, 0.0), true)];
+        assert_eq!(
+            s.choose(&dry, None, Some(search), &clip, &profile(), 2.0, &open())
+                .unwrap(),
+            Vec3::new(-200.0, 0.0, 0.0)
+        );
+        // A visible threat interrupts the hunt at once.
+        let e = enemy_at(Vec3::new(-500.0, 0.0, 0.0));
+        let dest = s
+            .choose(
+                &dry,
+                Some(&e),
+                Some(search),
+                &clip,
+                &profile(),
+                3.0,
+                &open(),
+            )
+            .unwrap();
+        assert_eq!(s.intent(), "fight");
+        assert!(dest.distance(dry.pos) < 900.0);
+    }
+
+    #[test]
+    fn unarmed_bot_still_may_loot_during_a_search() {
+        let mut s = Strategy::default();
+        // A hurt, unarmed bot grabs a medkit even while a contact is fresh.
+        let mut m = me();
+        m.health = 60.0;
+        let kit = [item(5, "item_healthkit", Vec3::new(-300.0, 0.0, 0.0), true)];
+        let dest = s
+            .choose(
+                &m,
+                None,
+                Some(Vec3::new(400.0, 0.0, 0.0)),
+                &kit,
+                &profile(),
+                1.0,
+                &open(),
+            )
+            .unwrap();
+        assert_eq!(
+            dest,
+            Vec3::new(-300.0, 0.0, 0.0),
+            "no weapons: loot competes"
+        );
     }
 }

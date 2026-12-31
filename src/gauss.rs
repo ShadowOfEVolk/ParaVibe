@@ -32,6 +32,8 @@ const HIT_MEMORY_RADIUS: f32 = 48.0;
 const HIT_MEMORY_TTL: f32 = 20.0;
 /// Maximum remembered hit points kept.
 const MAX_HIT_MEMORY: usize = 32;
+/// HL player bounding-box half width; predictions park this far off walls.
+const PLAYER_RADIUS: f32 = 16.0;
 
 #[derive(Clone, Debug)]
 pub struct Shot {
@@ -134,7 +136,21 @@ impl Gauss {
         // integral of v * exp(-t / tau) is v * tau * (1 - exp(-t / tau)).
         let horizon = (remaining_charge + age).max(0.0);
         let travel = obs.velocity * VELOCITY_TAU * (1.0 - (-horizon / VELOCITY_TAU).exp());
-        let predicted = obs.point + travel;
+        let mut predicted = obs.point + travel;
+
+        // Motion validation, geometry-only (`sound_trace` skips players): a
+        // running target cannot pass through solid cover, so clamp the
+        // prediction just short of any wall the movement path crosses.
+        if travel.length_squared() > 0.01 {
+            let motion = geo.sound_trace(obs.point, predicted);
+            if motion.start_solid || motion.all_solid {
+                return None;
+            }
+            if motion.fraction < 1.0 {
+                let distance = motion.end.distance(obs.point);
+                predicted = obs.point + travel.normalize() * (distance - PLAYER_RADIUS).max(0.0);
+            }
+        }
 
         // Point ray from the eye to the predicted position (GoldSrc semantics).
         let to = predicted - eye;
@@ -169,7 +185,9 @@ impl Gauss {
         if angle <= 0.05 {
             return None;
         }
-        let rev = geo.trace(predicted, eye);
+        // Geometry-only reverse: hidden players must never spoil the far-face
+        // measurement, so this uses `sound_trace` like the motion sweep.
+        let rev = geo.sound_trace(predicted, eye);
         if rev.hit != 0 || rev.fraction >= 0.99 || rev.start_solid || rev.all_solid {
             return None; // no clean far face on the prediction side
         }
@@ -191,13 +209,9 @@ impl Gauss {
         // angle is an incidence cosine in (0.05, 1]: use it directly.
         let angle_conf = angle;
 
-        // Aim at the prediction; if the target hugs the wall, shoot just past
-        // the far face so the blast still reaches it.
-        let aim = if entry.distance(predicted) <= thickness + 4.0 {
-            exit + dir * 4.0
-        } else {
-            predicted
-        };
+        // Never probe a hidden player's hull to adjust a prediction.
+        let hugging = entry.distance(predicted) <= thickness + 4.0;
+        let aim = if hugging { exit + dir * 4.0 } else { predicted };
 
         // Self-blast risk: an impact point too close to us detonates on us.
         let entry_dist = eye.distance(entry);
@@ -320,8 +334,27 @@ mod tests {
 
     impl Geometry for FakeWorld {
         fn trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.sweep(from, to, false)
+        }
+        // Sound ignores players: only world (id 0) geometry blocks it.
+        fn sound_trace(&self, from: Vec3, to: Vec3) -> Trace {
+            self.sweep(from, to, true)
+        }
+        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
+            self.trace(from, to)
+        }
+        fn hazardous(&self, _point: Vec3) -> bool {
+            false
+        }
+    }
+
+    impl FakeWorld {
+        fn sweep(&self, from: Vec3, to: Vec3, world_only: bool) -> Trace {
             // A ray starting inside a solid reports start_solid (GoldSrc-like).
             for (min, max, id) in &self.walls {
+                if world_only && *id != 0 {
+                    continue;
+                }
                 let inside = (0..3).all(|a| from[a] >= min[a] && from[a] <= max[a]);
                 if inside {
                     return Trace {
@@ -336,6 +369,9 @@ mod tests {
             }
             let mut best: Option<(f32, Vec3, i32)> = None;
             for (min, max, id) in &self.walls {
+                if world_only && *id != 0 {
+                    continue;
+                }
                 if let Some(hit) = ray_box(from, to, *min, *max) {
                     if best.as_ref().map_or(true, |&(t, _, _)| hit.0 < t) {
                         best = Some((hit.0, hit.1, *id));
@@ -360,13 +396,6 @@ mod tests {
                     hit: id,
                 },
             }
-        }
-        fn hull(&self, from: Vec3, to: Vec3, _duck: bool) -> Trace {
-            // Fake hull = point trace (fine for these tests).
-            self.trace(from, to)
-        }
-        fn hazardous(&self, _point: Vec3) -> bool {
-            false
         }
     }
 
@@ -657,6 +686,126 @@ mod tests {
         let mut g = Gauss::default();
         let geo = FakeWorld::default();
         assert!(g.plan(Vec3::ZERO, 0.0, 0.0, &geo).is_none());
+    }
+
+    /// A sound target already behind cover, running parallel to it: the plan
+    /// must wallbang with the damped lead, not refuse or aim at the wall.
+    #[test]
+    fn moving_unseen_target_behind_wall() {
+        let mut g = Gauss::default();
+        g.observe_sound(
+            3,
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(0.0, 300.0, 0.0),
+            10.0,
+        );
+        // Tall wall: the aim ray must cross it despite the parallel run.
+        let geo = FakeWorld {
+            walls: vec![(
+                Vec3::new(200.0, -50.0, -50.0),
+                Vec3::new(206.0, 400.0, 50.0),
+                0,
+            )],
+        };
+        let shot = g
+            .plan_audio(Vec3::ZERO, 10.0, 0.5, &geo)
+            .expect("wallbang on a mover behind cover");
+        assert!(shot.through_wall);
+        let expected_y = 300.0 * VELOCITY_TAU * (1.0 - (-0.5 / VELOCITY_TAU).exp());
+        assert!((shot.aim.y - expected_y).abs() < 0.1, "y = {}", shot.aim.y);
+    }
+
+    /// The extrapolated run would carry the target into a solid block behind
+    /// the cover wall: the prediction must stop short of it, not walk in.
+    #[test]
+    fn motion_prediction_stops_at_obstacle() {
+        let mut g = Gauss::default();
+        g.observe_sound(
+            3,
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(0.0, 300.0, 0.0),
+            10.0,
+        );
+        let geo = FakeWorld {
+            walls: vec![
+                // Thin cover wall between us and the target.
+                (
+                    Vec3::new(200.0, -50.0, -50.0),
+                    Vec3::new(206.0, 50.0, 50.0),
+                    0,
+                ),
+                // Solid obstacle ahead of the runner (y >= 60).
+                (
+                    Vec3::new(380.0, 60.0, -50.0),
+                    Vec3::new(420.0, 200.0, 50.0),
+                    0,
+                ),
+            ],
+        };
+        let shot = g
+            .plan_audio(Vec3::ZERO, 10.0, 0.5, &geo)
+            .expect("wallbang at the stopped prediction");
+        assert!(shot.through_wall);
+        // Damped run reaches ~140, deep inside the obstacle; clamped below 60.
+        assert!(shot.aim.y < 60.0, "y = {}", shot.aim.y);
+    }
+
+    /// The prediction sits inside the hidden target's own hull and another
+    /// player edict stands in the open behind cover: the geometry-only
+    /// reverse far-face trace must ignore both, where a player-aware trace
+    /// would report start_solid / a hit and refuse the plan.
+    #[test]
+    fn reverse_trace_ignores_hidden_players() {
+        let mut g = Gauss::default();
+        g.observe_sound(3, Vec3::new(400.0, 0.0, 0.0), Vec3::ZERO, 10.0);
+        let geo = FakeWorld {
+            walls: vec![
+                (
+                    Vec3::new(200.0, -50.0, -50.0),
+                    Vec3::new(206.0, 50.0, 50.0),
+                    0,
+                ),
+                // Target edict 3's hull around the predicted spot.
+                (
+                    Vec3::new(392.0, -16.0, -16.0),
+                    Vec3::new(408.0, 16.0, 16.0),
+                    3,
+                ),
+                // Another player edict in the open, behind the cover wall.
+                (
+                    Vec3::new(240.0, -20.0, -20.0),
+                    Vec3::new(260.0, 20.0, 20.0),
+                    5,
+                ),
+            ],
+        };
+        let shot = g
+            .plan_audio(Vec3::ZERO, 10.0, 0.0, &geo)
+            .expect("hidden hulls must not block the wallbang");
+        assert!(shot.through_wall);
+        assert_eq!(shot.aim, Vec3::X * 400.0);
+    }
+
+    /// Target pressed right against the far face: aim just past the face so
+    /// the blast reaches it instead of inside the wall.
+    #[test]
+    fn hugging_target_aims_just_past_far_face() {
+        let mut g = Gauss::default();
+        g.observe(1, Vec3::new(210.0, 0.0, 0.0), Vec3::ZERO, 10.0);
+        let geo = FakeWorld {
+            walls: vec![(
+                Vec3::new(200.0, -50.0, -50.0),
+                Vec3::new(206.0, 50.0, 50.0),
+                0,
+            )],
+        };
+        let shot = g.plan(Vec3::ZERO, 10.0, 0.0, &geo).expect("hug shot");
+        assert!(shot.through_wall);
+        assert!(
+            shot.aim.x > 206.0 && shot.aim.x < 211.0,
+            "x = {}",
+            shot.aim.x
+        );
     }
 
     #[test]

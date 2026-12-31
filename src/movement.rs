@@ -224,8 +224,8 @@ impl Movement {
             self.stuck_t = 0.0;
         }
 
-        if dist < 16.0 {
-            return m; // arrived
+        if dist < 16.0 && input.threat.is_none() {
+            return m; // arrival ends travel, not combat dodging
         }
 
         if input.on_ladder {
@@ -345,7 +345,10 @@ impl Movement {
             }
             let to_t = threat - input.pos;
             let tdist = Vec3::new(to_t.x, to_t.y, 0.0).length();
-            if tdist < DODGE_RANGE && tdist > 1.0 {
+            // At the preferred firing range, strafe instead of standing
+            // still. Don't close the gap that strategy chose to preserve.
+            let hold_range = dist < 16.0;
+            if (tdist < DODGE_RANGE || hold_range) && tdist > 1.0 {
                 self.dodge_t += dt;
                 if self.dodge_t >= DODGE_PERIOD {
                     self.dodge_t -= DODGE_PERIOD;
@@ -354,7 +357,7 @@ impl Movement {
                 let mut side = self.dodge_dir * input.max_speed;
                 let mut fwd = if tdist < 150.0 {
                     -input.max_speed * 0.5
-                } else if tdist > 350.0 {
+                } else if tdist > 350.0 && tdist < DODGE_RANGE {
                     input.max_speed * 0.5
                 } else {
                     0.0

@@ -319,7 +319,8 @@ impl Tactics {
         // Take real geometry cover to reload: when hurt, or the active
         // weapon is low with reserves left — even at full health.
         let reserve = me.ammo.get(me.active as usize).copied().unwrap_or(0);
-        if me.health < COVER_HEALTH || (me.clip <= LOW_CLIP && reserve > 0) {
+        // GoldSrc reports -1 for weapons without a magazine, including Gauss.
+        if me.health < COVER_HEALTH || ((0..=LOW_CLIP).contains(&me.clip) && reserve > 0) {
             if let Some(p) = self.cover_point(me, enemy, geo) {
                 self.hold = Some((p, now + RELOAD_HOLD_S, "cover_reload"));
                 return Some((p, "cover_reload"));
@@ -671,6 +672,17 @@ mod tests {
         // After the cooldown a hurt bot feigns again.
         let g4 = t.goal(&me, Some(&foe), 45.0, &WallGeo).unwrap();
         assert_eq!(g4.1, "feign_retreat");
+
+        let mut gauss = bot(Vec3::new(-300.0, 0.0, 0.0), 1, true, 100.0);
+        gauss.active = 9;
+        gauss.clip = -1;
+        gauss.ammo[9] = 80;
+        let mut armed = Tactics::default();
+        armed.observe(&gauss, Some(&foe), &[], 0.5, &WallGeo);
+        assert_ne!(
+            armed.goal(&gauss, Some(&foe), 1.0, &WallGeo).map(|g| g.1),
+            Some("cover_reload")
+        );
 
         // Reload cover even when healthy: dry clip, rounds in reserve.
         let mut t2 = Tactics::default();

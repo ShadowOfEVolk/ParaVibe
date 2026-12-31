@@ -799,6 +799,46 @@ fn goalless_bot_roams_facing_travel() {
 }
 
 #[test]
+fn advancing_on_gunfire_does_not_reverse_for_ordinary_loot() {
+    let mut brain = Brain::default();
+    let mut bot = me(1, Vec3::ZERO);
+    bot.health = 100.0;
+    let mut graph = Graph::default();
+    let geo = Geo { wall: false };
+    let fight = Vec3::X * 1100.0;
+    let loot = [Item {
+        id: 42,
+        pos: -Vec3::X * 100.0,
+        classname: "item_battery".into(),
+        available: true,
+    }];
+    brain.noise(
+        Noise {
+            slot: 2,
+            kind: Kind::Shot(7),
+            pos: fight,
+            volume: 1.0,
+        },
+        30.0,
+    );
+    for tick in 0..500 {
+        let now = 30.0 + tick as f32 * 0.01;
+        bot.pos = Vec3::X * (tick as f32 * 1.6);
+        bot.eye = bot.pos + Vec3::Z * 28.0;
+        bot.velocity = Vec3::X * 160.0;
+        let a = brain.tick(&bot, &[], &loot, &profile(), &mut graph, now, 0.01, &geo);
+        bot.yaw = a.angles.y;
+        bot.pitch = a.angles.x;
+        assert_eq!(brain.intent(), "hunt", "lost the pursuit at {now}");
+        assert!(
+            angle_diff(bot.yaw, 0.0).abs() < 60.0,
+            "turned away at {now}"
+        );
+    }
+    assert!(brain.strategy.experience.activity(fight, 35.0) > 0.5);
+}
+
+#[test]
 fn investigates_contact_before_loot_and_leaves_after_checking() {
     let mut brain = Brain::default();
     let mut now = 0.0;
@@ -1219,6 +1259,20 @@ fn footsteps_redirect_the_watch_without_abandoning_the_perch() {
 }
 
 #[test]
+fn level_patrol_does_not_aim_at_waypoint_feet() {
+    let mut brain = Brain::default();
+    let mut bot = me(1, Vec3::ZERO);
+    bot.velocity = Vec3::X * 250.0;
+    bot.health = 100.0;
+    let mut now = SIM_START;
+    brain.last_strategy = now;
+    brain.goal = Some(Vec3::X * 80.0);
+    let frames = run_hz100(&mut brain, &mut bot, &mut now, 25);
+    assert!(frames.iter().all(|a| a.angles.x.abs() < 5.0));
+    assert!(frames.iter().any(|a| a.forward > 200.0));
+}
+
+#[test]
 fn reverse_goal_turns_smoothly_at_100hz() {
     let mut brain = Brain::default();
     let mut now = 50.0;
@@ -1242,6 +1296,15 @@ fn reverse_goal_turns_smoothly_at_100hz() {
         );
         prev = a.angles.y;
     }
+    let first = angle_diff(frames[1].angles.y, frames[0].angles.y).abs();
+    let peak = frames
+        .windows(2)
+        .map(|p| angle_diff(p[1].angles.y, p[0].angles.y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        first < peak * 0.8,
+        "turn must accelerate, not rotate at constant speed"
+    );
     // Facing away for the first stretch: forward drive is throttled to a
     // crawl until the view has swung around (no sprinting backwards).
     assert!(

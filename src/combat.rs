@@ -15,8 +15,8 @@
 //! a validated penetrable wall; it never injects a target for other weapons.
 //!
 //! Aim is a substepped spring-damper over view angles: skill sets the top
-//! speed, acceleration limit and damping (low skill swings fast, overshoots
-//! and occasionally jerks on acquisition, then corrects). Integration runs in
+//! speed, acceleration limit and damping. Low skill can overshoot and
+//! correct without an artificial sideways kick. Integration runs in
 //! fixed 1/120 s substeps so the trajectory is frame-rate independent.
 
 use glam::Vec2;
@@ -39,7 +39,7 @@ const SWITCH_TIME: f32 = 0.9;
 const RELOAD_TIME: f32 = 1.5;
 /// Gauss spin-up rate (charge points per second); self-safe charge in ~1s.
 const GAUSS_SPIN_RATE: f32 = 85.0;
-/// Never spin the gauss above this: releasing above ~90 charge hurts the holder.
+/// Internal power estimate saturates independently of the overload timer.
 const GAUSS_SAFE_CHARGE: f32 = 85.0;
 /// Wallbang shots want a solid charge behind them.
 const GAUSS_WALL_CHARGE: f32 = 50.0;
@@ -65,7 +65,8 @@ const SOUND_MIN_SPEED: f32 = 40.0;
 const GAUSS_PRECHARGE_CELLS: f32 = 14.0;
 /// Hard real-time cap on ANY held charge (sound or visible), wall-clock:
 /// past this the charge is cancelled by selecting a non-gauss weapon.
-const GAUSS_CHARGE_MAX_HOLD: f32 = 1.6;
+/// HLDM overloads a beam held past ~10s: cap at 9.5s with margin.
+const GAUSS_CHARGE_MAX_HOLD: f32 = 9.5;
 /// After a sound-driven charge dies unshot, this slot may not trigger a new
 /// anticipatory charge for this long (no repeated charge on the same noise).
 const SOUND_CHARGE_COOLDOWN: f32 = 3.0;
@@ -347,17 +348,6 @@ fn lead(from: Vec3, to: Vec3, target_vel: Vec3, speed: f32) -> Vec3 {
     to + target_vel * t
 }
 
-/// Stable pseudo-random seed for the occasional acquisition jerk: derived
-/// only from the entity id and the acquisition time, no rng and no state.
-fn jerk_seed(entity: i32, now: f32) -> u64 {
-    let mut h = (entity as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (now.to_bits() as u64).rotate_left(32);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    h
-}
-
 /// Combat state machine: aiming, weapon choice and trigger control.
 pub struct Combat {
     gauss: Gauss,
@@ -510,10 +500,18 @@ impl Combat {
         if dist < 64.0 {
             return "weapon_crowbar";
         }
-        if input.has_gauss && input.cells >= GAUSS_MIN_CELLS {
+        if input.has_gauss && (input.cells >= GAUSS_MIN_CELLS || self.charge > 0.0) {
             return "weapon_gauss";
         }
         self.fallback(input, dist)
+    }
+
+    /// Navigation owned the view on the last frame. Start the next swing
+    /// from the command the player actually saw, not the previous fight.
+    pub(crate) fn sync_view(&mut self, angles: Vec2) {
+        self.aim = angles;
+        self.aim_vel = Vec2::ZERO;
+        self.aim_valid = true;
     }
 
     /// One combat tick.
@@ -566,13 +564,11 @@ impl Combat {
         self.zoomed = input.zoomed;
 
         // ---- target memory (visible frames only) ----
-        let mut new_target = false;
         if let Some(t) = input.target {
             if self.seen_entity != Some(t.entity) {
                 // New enemy: reset the trigger but TRANSFER any spun-up
                 // charge (anticipatory precharge carries onto acquisition).
                 self.acquired_at = input.now;
-                new_target = true;
             }
             self.seen_entity = Some(t.entity);
             self.seen_at = input.now;
@@ -593,6 +589,19 @@ impl Combat {
         } else {
             0.0
         };
+
+        // Holster before GoldSrc can overload or force a shot on empty cells,
+        // even when the target changes on this frame.
+        if self.charge > 0.0
+            && (input.cells <= 2.0 || input.now - self.charge_started_at >= GAUSS_CHARGE_MAX_HOLD)
+        {
+            if let Some(s) = self.sound {
+                self.sound_charge_block = Some((s.slot, input.now + SOUND_CHARGE_COOLDOWN));
+            }
+            self.cancel_charge(&input, dist, &mut atk);
+            atk.angles = self.aim;
+            return atk;
+        }
 
         // ---- weapon selection ----
         let desired = self.choose(&input, dist, visible, geo);
@@ -642,12 +651,24 @@ impl Combat {
         // gauss in hand earns a charged wallbang; visible targets always
         // outrank it and it never touches the visual memory above.
         let sound_strong = self.sound_strong(input.now);
-        let sound_engaged = !engaged
-            && input.target.is_none()
-            && self.seen_entity.is_none()
+        // After losing sight, a fresh strong heard contact for the same
+        // slot, newer than the last sight, re-engages the gauss for a
+        // wallbang immediately (even inside MEMORY_TIME). A visible target
+        // always outranks the heard track.
+        let same_slot_fresh = self.seen_entity.is_none()
+            || self
+                .sound
+                .as_ref()
+                .is_some_and(|s| Some(s.slot) == self.seen_entity && s.at > self.seen_at);
+        // Hold only on continuing evidence; once spun up, cells burning
+        // below GAUSS_MIN_CELLS must not drop the charge — only depletion
+        // (a release needs two cells) does.
+        let cells_ok = input.cells >= GAUSS_MIN_CELLS || (self.charge > 0.0 && input.cells > 2.0);
+        let sound_engaged = input.target.is_none()
             && sound_strong
+            && same_slot_fresh
             && desired == "weapon_gauss"
-            && input.cells >= GAUSS_MIN_CELLS;
+            && cells_ok;
 
         if self.charge > 0.0 && !engaged && !sound_engaged {
             // Memory expired with the charge still spun up: the only safe
@@ -672,10 +693,7 @@ impl Combat {
             let aplan = self.gauss.plan_audio(input.eye, input.now, horizon, geo);
             let aim_point = aplan.as_ref().map_or(s.pos, |sh| sh.aim);
             let desired_angles = angles_from_dir(aim_point - input.eye);
-            let dp = angle_delta(self.aim.x, desired_angles.x);
-            let dy = angle_delta(self.aim.y, desired_angles.y);
-            let err = (dp * dp + dy * dy).sqrt();
-            self.track(desired_angles, profile, dt);
+            let err = self.track(desired_angles, profile, dt);
             atk.angles = self.aim;
             let tolerance = ((4.0 - profile.aim as f32 * 0.25).max(1.0) * 2.0 / 3.0).max(0.5);
             if active && !needs_reload && input.now >= self.fire_ok_at {
@@ -687,12 +705,24 @@ impl Combat {
         // ---- aim point (face the wall while placing a tripmine) ----
         // Gauss uses the beam planner's Shot.aim: it accounts for the target's
         // predicted position and, for wallbangs, the far wall face.
-        let plan = if desired == "weapon_gauss" && input.cells >= GAUSS_MIN_CELLS {
-            // Remaining spin-up time, not elapsed: shrinks as the charge grows.
+        let plan = if desired == "weapon_gauss"
+            && (input.cells >= GAUSS_MIN_CELLS || (self.charge > 0.0 && input.cells > 2.0))
+        {
+            // Remaining spin-up time, not elapsed: shrinks as the charge
+            // grows. A hidden (memory) target is re-engaged through the
+            // wall, so the release lands at GAUSS_WALL_CHARGE; the planner's
+            // own memory filter expires the track and drops the plan.
             let horizon = if self.charge > 0.0 {
-                ((GAUSS_SHOT_CHARGE - self.charge) / GAUSS_SPIN_RATE).max(0.1)
-            } else {
+                let release = if visible {
+                    GAUSS_SHOT_CHARGE
+                } else {
+                    GAUSS_WALL_CHARGE
+                };
+                ((release - self.charge) / GAUSS_SPIN_RATE).max(0.1)
+            } else if visible {
                 GAUSS_PLAN_HORIZON
+            } else {
+                GAUSS_WALL_CHARGE / GAUSS_SPIN_RATE
             };
             self.gauss.plan(input.eye, input.now, horizon, geo)
         } else {
@@ -702,32 +732,20 @@ impl Combat {
             Some(point) if desired == "weapon_tripmine" => point,
             _ => match plan.as_ref() {
                 Some(shot) if desired == "weapon_gauss" => shot.aim,
-                _ => self.aim_point(desired, dist, input.eye, input.velocity, scoped),
+                // Track the hitscan point while the scope settles; only
+                // the trigger waits for the full settle interval.
+                _ => self.aim_point(
+                    desired,
+                    dist,
+                    input.eye,
+                    input.velocity,
+                    desired == "weapon_crossbow" && input.zoomed,
+                ),
             },
         };
         let desired_angles = angles_from_dir(aim_point - input.eye);
 
-        // ---- human aim: skill-scaled spring over view angles ----
-        let max_speed = 180.0 + profile.aim as f32 * 60.0;
-        let dp = angle_delta(self.aim.x, desired_angles.x);
-        let dy = angle_delta(self.aim.y, desired_angles.y);
-        let err = (dp * dp + dy * dy).sqrt();
-        if new_target && err > 5.0 {
-            // Swinging onto a fresh target carries momentum: low skill swings
-            // fast and past the mark, occasionally with a lateral jerk that
-            // must be corrected before the trigger settles.
-            let s = profile.aim as f32;
-            let aggress = (0.85 - s * 0.055).max(0.15);
-            let mut vel = Vec2::new(dp.signum(), dy.signum()) * max_speed * aggress;
-            let seed = jerk_seed(self.seen_entity.unwrap_or(0), input.now);
-            if seed % 4 != 0 {
-                let ang = (((seed >> 8) % 360) as f32).to_radians();
-                let mag = max_speed * 0.2 * (1.1 - s * 0.08).max(0.1);
-                vel += Vec2::new(ang.cos(), ang.sin()) * mag;
-            }
-            self.aim_vel = vel;
-        }
-        self.track(desired_angles, profile, dt);
+        let err = self.track(desired_angles, profile, dt);
         atk.angles = self.aim;
 
         if !active || needs_reload {
@@ -780,7 +798,7 @@ impl Combat {
     /// velocity at the skill-scaled max speed, damping grows with skill
     /// (critically damped at aim 10, so the top skill never overshoots).
     /// Substepped at fixed 1/120 s: the trajectory does not depend on tick rate.
-    fn track(&mut self, desired: Vec2, profile: &Profile, dt: f32) {
+    fn track(&mut self, desired: Vec2, profile: &Profile, dt: f32) -> f32 {
         let s = profile.aim as f32;
         let max_speed = 180.0 + s * 60.0;
         let max_accel = 3000.0 + s * 400.0;
@@ -790,20 +808,15 @@ impl Combat {
         while left > 1e-6 {
             let step = left.min(1.0 / 120.0);
             left -= step;
-            let dp = angle_delta(self.aim.x, desired.x);
-            let dy = angle_delta(self.aim.y, desired.y);
-            let mut ax = wn * wn * dp - 2.0 * zeta * wn * self.aim_vel.x;
-            let mut ay = wn * wn * dy - 2.0 * zeta * wn * self.aim_vel.y;
-            let al = (ax * ax + ay * ay).sqrt();
-            if al > max_accel {
-                ax *= max_accel / al;
-                ay *= max_accel / al;
-            }
-            self.aim_vel.x = (self.aim_vel.x + ax * step).clamp(-max_speed, max_speed);
-            self.aim_vel.y = (self.aim_vel.y + ay * step).clamp(-max_speed, max_speed);
-            self.aim.x += self.aim_vel.x * step;
-            self.aim.y += self.aim_vel.y * step;
+            let delta = Vec2::new(desired.x - self.aim.x, angle_delta(self.aim.y, desired.y));
+            let accel = delta * (wn * wn) - self.aim_vel * (2.0 * zeta * wn);
+            self.aim_vel = (self.aim_vel + accel.clamp_length_max(max_accel) * step)
+                .clamp_length_max(max_speed);
+            self.aim += self.aim_vel * step;
+            self.aim.x = self.aim.x.clamp(-89.0, 89.0);
         }
+        // Trigger discipline must use the angles sent with this command.
+        Vec2::new(desired.x - self.aim.x, angle_delta(self.aim.y, desired.y)).length()
     }
 
     /// Weapon to hold this tick: satchel detonation first, then utilities,
@@ -860,14 +873,18 @@ impl Combat {
 
         if input.target.is_none() {
             // A strong sound track with the gauss available: pull the gauss
-            // for a possible charged wallbang.
-            if self.sound_strong(input.now) && input.has_gauss && input.cells >= GAUSS_MIN_CELLS {
+            // for a possible charged wallbang. Mid-hold the charge burns
+            // cells below GAUSS_MIN_CELLS: keep
+            // the gauss out while it can still release (two cells per shot).
+            let cells_ok =
+                input.cells >= GAUSS_MIN_CELLS || (self.charge > 0.0 && input.cells > 2.0);
+            if self.sound_strong(input.now) && input.has_gauss && cells_ok {
                 return "weapon_gauss";
             }
             // Keep the gun that is already in hand while nothing is visible;
             // only swap when it can no longer fire at all.
             let keep = match input.weapon {
-                "weapon_gauss" => input.cells >= GAUSS_MIN_CELLS,
+                "weapon_gauss" => cells_ok,
                 w => self.has_ammo(input, w),
             };
             return if keep {
@@ -973,15 +990,6 @@ impl Combat {
             .as_ref()
             .is_some_and(|s| s.through_wall && s.confidence >= WALLBANG_CONFIDENCE);
         if self.charge > 0.0 {
-            // Hard real-time cap on the hold, valid or anticipatory: past
-            // it the charge is cancelled by a real weapon switch.
-            if input.now - self.charge_started_at >= GAUSS_CHARGE_MAX_HOLD {
-                if let Some(s) = self.sound {
-                    self.sound_charge_block = Some((s.slot, input.now + SOUND_CHARGE_COOLDOWN));
-                }
-                self.cancel_charge(input, 0.0, atk);
-                return;
-            }
             if !good {
                 // Anticipatory hold: credible approach but no wallbang plan
                 // yet. Keep spinning aimed at the track; release still
@@ -1092,11 +1100,6 @@ impl Combat {
                 .is_some_and(|s| !s.through_wall && s.confidence >= 0.6);
 
         if self.charge > 0.0 {
-            // Hard real-time cap on any held charge, including holds off aim.
-            if input.now - self.charge_started_at >= GAUSS_CHARGE_MAX_HOLD {
-                self.cancel_charge(input, dist, atk);
-                return;
-            }
             // Charge in progress: the beam must stay safe, or abort by
             // switching weapons (a switch cancels the spin in game). A
             // transferred anticipatory charge releases on a direct visible
@@ -1429,7 +1432,7 @@ mod tests {
         let mut held = 0usize;
         let mut hold_started = 0.0f32;
         let mut cancelled = false;
-        for i in 0..200 {
+        for i in 0..720 {
             now += 0.016;
             let ct = (i % 19 == 0).then(|| {
                 heard_contact(
@@ -1459,8 +1462,12 @@ mod tests {
                     "timeout cancels via non-gauss weapon"
                 );
                 assert!(
-                    now - hold_started < GAUSS_CHARGE_MAX_HOLD + 0.1,
-                    "hold respects the ~1.6s real-time cap"
+                    now - hold_started >= GAUSS_CHARGE_MAX_HOLD - 0.5,
+                    "hold actually runs to the real-time cap"
+                );
+                assert!(
+                    now - hold_started < GAUSS_CHARGE_MAX_HOLD + 0.3,
+                    "hold respects the ~9.5s real-time cap (10s overload)"
                 );
                 cancelled = true;
                 break;
@@ -1478,6 +1485,84 @@ mod tests {
     }
 
     #[test]
+    fn renewed_heard_track_inside_memory_reengages_then_stale_cancels() {
+        let mut c = Combat::default();
+        let p = profile(9, 9);
+        let mut now = 10.0;
+        // See the enemy once so a visual memory exists.
+        c.step(
+            input(now, 0.0, Some(enemy(1000.0, 3)), &TEST_AMMO),
+            &p,
+            &Wall,
+        );
+        // Lose sight; inside MEMORY_TIME a fresh strong same-slot heard
+        // track, newer than the last sight, re-engages the gauss at once.
+        let seen_at = now;
+        let mut reengaged = false;
+        let mut held = 0usize;
+        for i in 0..30 {
+            now += 0.016;
+            let ct = (i % 5 == 0).then(|| {
+                heard_contact(
+                    3,
+                    Vec3::new(1000.0, (now - 10.0) * 250.0, 0.0),
+                    Vec3::new(0.0, 250.0, 0.0),
+                    now,
+                    Kind::Step,
+                )
+            });
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = ct;
+            let atk = c.step(inp, &p, &Wall);
+            assert_eq!(atk.buttons & IN_ATTACK, 0, "never a blind primary shot");
+            if atk.tracking_sound && now - seen_at < MEMORY_TIME {
+                reengaged = true;
+            }
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held += 1;
+            }
+        }
+        assert!(
+            reengaged,
+            "fresh same-slot heard contact re-engages inside MEMORY_TIME"
+        );
+        assert!(
+            held >= 2,
+            "charge spins up on the renewed track, held={held}"
+        );
+        // Evidence dies (no more hearing from ~10.5, memory expires at
+        // seen_at+2.0): re-arms while evidence is still fresh are fine,
+        // but past the memory horizon nothing may hold or fire again.
+        let mut held_any = false;
+        let mut last_attack2 = 0.0f32;
+        for _ in 0..260 {
+            now += 0.016;
+            let atk = c.step(input(now, 0.0, None, &TEST_AMMO), &p, &Wall);
+            assert_eq!(
+                atk.buttons & IN_ATTACK,
+                0,
+                "stale renewed track: never released blind"
+            );
+            if atk.buttons & IN_ATTACK2 != 0 {
+                held_any = true;
+                last_attack2 = now;
+            }
+            if now > seen_at + MEMORY_TIME + 0.5 {
+                assert_eq!(
+                    atk.buttons & (IN_ATTACK | IN_ATTACK2),
+                    0,
+                    "past the evidence horizon nothing holds or fires"
+                );
+            }
+        }
+        assert!(held_any, "hold was live when the track died");
+        assert!(
+            last_attack2 <= seen_at + MEMORY_TIME + 0.5,
+            "no charge held past the memory horizon, last={last_attack2}"
+        );
+    }
+
+    #[test]
     fn sound_charge_cooldown_blocks_same_sound() {
         let mut c = Combat::default();
         let p = profile(9, 9);
@@ -1485,7 +1570,7 @@ mod tests {
         // Spin an anticipatory charge until the cap cancels it.
         let mut timed_out = false;
         let mut held = 0usize;
-        for i in 0..200 {
+        for i in 0..720 {
             now += 0.016;
             let ct = (i % 19 == 0).then(|| {
                 heard_contact(
@@ -1535,6 +1620,36 @@ mod tests {
             rechaged |= atk.buttons & IN_ATTACK2 != 0;
         }
         assert!(!rechaged);
+    }
+
+    #[test]
+    fn charging_survives_ammo_burn_but_holsters_before_depletion() {
+        let mut c = Combat::default();
+        for i in 0..=120 {
+            let now = 10.0 + i as f32 * 0.01;
+            let mut inp = input(now, 0.0, None, &TEST_AMMO);
+            inp.heard = Some(heard_contact(
+                3,
+                Vec3::X * (800.0 - i as f32),
+                -Vec3::X * 100.0,
+                now,
+                Kind::Step,
+            ));
+            inp.cells = if i < 60 {
+                14.0
+            } else if i < 120 {
+                8.0
+            } else {
+                2.0
+            };
+            let a = c.step(inp, &profile(9, 9), &Thick);
+            if i == 120 {
+                assert_eq!(a.buttons & (IN_ATTACK | IN_ATTACK2), 0);
+                assert!(a.selection.is_some_and(|w| w != "weapon_gauss"));
+            } else if i >= 60 {
+                assert_ne!(a.buttons & IN_ATTACK2, 0);
+            }
+        }
     }
 
     #[test]
@@ -2472,18 +2587,28 @@ mod tests {
     }
 
     #[test]
-    fn acquisition_jerk_corrects_itself() {
-        let ys = aim_sim(5, 60.0, 1, 100, 1.5);
-        // The acquisition jerk visibly displaces the aim early...
-        let early = ys[..30]
-            .iter()
-            .fold(0.0f32, |m, y| m.max((*y - 60.0).abs()));
-        assert!(
-            early > 5.0,
-            "acquisition error must be visible, got {early}"
-        );
-        // ...and the correction settles back onto the target.
-        assert!((ys[ys.len() - 1] - 60.0).abs() < 0.2);
+    fn acquisition_starts_at_patrol_heading_without_sideways_kick() {
+        let mut c = Combat::default();
+        let p = profile(8, 8);
+        c.step(input(10.0, 0.0, None, &TEST_AMMO), &p, &Clear);
+        c.sync_view(Vec2::new(0.0, 120.0));
+        let mut yaw = 120.0;
+        for i in 1..=100 {
+            let a = c.step(
+                input(
+                    10.0 + i as f32 * 0.01,
+                    yaw,
+                    Some(enemy(500.0, 1)),
+                    &TEST_AMMO,
+                ),
+                &p,
+                &Clear,
+            );
+            assert!(a.angles.x.abs() < 0.001, "horizontal turn changed pitch");
+            assert!((a.angles.y - yaw).abs() < 6.7);
+            yaw = a.angles.y;
+        }
+        assert!(yaw.abs() < 0.5);
     }
 
     #[test]

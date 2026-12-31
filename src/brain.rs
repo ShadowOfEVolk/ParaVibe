@@ -36,6 +36,17 @@ const CHARGER_REACH: f32 = 72.0;
 /// Max view turn rate outside combat (deg/s): a bit of aim inertia so the
 /// bot doesn't snap 180° when a goal flips behind it.
 const TURN_RATE: f32 = 540.0;
+/// Yaw braking time constant (s) outside combat: the turn rate shrinks with
+/// the remaining error, so turns ease out instead of hitting a hard stop.
+const TURN_BRAKE: f32 = 0.085;
+/// Yaw angular acceleration (deg/s^2) toward the braked target rate: turns
+/// ease in as well, no instant 540°/s snap.
+const YAW_ACCEL: f32 = 4800.0;
+/// Pitch ease rate outside combat (deg/s).
+const PITCH_RATE: f32 = 180.0;
+/// A destination within this z of our feet is a flat path: ease the pitch
+/// to eye level instead of staring down at the waypoint.
+const FLAT_STEP: f32 = 24.0;
 /// Forward speed is throttled to zero while our view is this far off the
 /// travel direction (cos threshold); we turn first, then run.
 const FACE_ALIGN: f32 = 0.2;
@@ -182,6 +193,8 @@ pub struct Brain {
     shot: Option<(i32, f32)>,
     /// Rising-edge latch for the victim hurt feedback flag.
     hurt_latch: bool,
+    /// Current smoothed yaw turn rate outside combat (deg/s; signed).
+    yaw_vel: f32,
 }
 
 impl Default for Brain {
@@ -211,6 +224,7 @@ impl Default for Brain {
             tactical_tag: None,
             shot: None,
             hurt_latch: false,
+            yaw_vel: 0.0,
         }
     }
 }
@@ -249,6 +263,9 @@ impl Brain {
         while self.sound_buf.front().map_or(false, |(at, _)| *at <= now) {
             let (_, n) = self.sound_buf.pop_front().unwrap();
             self.hearing.push(n, now);
+            if matches!(n.kind, Kind::Shot(_)) {
+                self.strategy.experience.witness(n.pos, now);
+            }
             // Holding a perch: never abandon it for a sound. Hearing keeps
             // the contact (we watch the last-heard spot), but the search
             // layer stays quiet so the goal is not overwritten.
@@ -315,6 +332,7 @@ impl Brain {
         self.tactical_tag = None;
         self.shot = None;
         self.hurt_latch = false;
+        self.yaw_vel = 0.0;
     }
 
     /// A player slot died / disconnected / respawned elsewhere. The caller
@@ -616,15 +634,27 @@ impl Brain {
         // Smooth dt-limited turn outside combat (wrap-aware ±180°). Combat
         // and ladders keep the exact yaw: aim and ladder grabs can't wait.
         let face_yaw = if combat_view || me.ladder {
+            self.yaw_vel = 0.0;
             desired_yaw
         } else {
             let err = (desired_yaw - me.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let max = if watch.is_some() && react.is_none() {
+            let cap = if watch.is_some() && react.is_none() {
                 120.0
             } else {
                 TURN_RATE
-            } * dt;
-            me.yaw + err.clamp(-max, max)
+            };
+            // Ease in and out: the target rate shrinks with the remaining
+            // error (braking) and the rate itself ramps (acceleration).
+            let want = (err / TURN_BRAKE).clamp(-cap, cap);
+            self.yaw_vel += (want - self.yaw_vel).clamp(-YAW_ACCEL * dt, YAW_ACCEL * dt);
+            let step = self.yaw_vel * dt;
+            if step * err >= 0.0 && step.abs() >= err.abs() {
+                // Land exactly on the target, never overshoot past it.
+                self.yaw_vel = 0.0;
+                desired_yaw
+            } else {
+                me.yaw + step
+            }
         };
         let motion = if holding {
             // Holding the spot: neutral movement, no step commands, no jumps.
@@ -790,14 +820,25 @@ impl Brain {
         } else {
             // Nobody visible: face where we actually walk (a moving bot adds
             // the corner peek); a standing bot keeps a neutral view instead of
-            // staring at roam waypoints.
+            // staring at roam waypoints. A fresh sound (incl. damage) is
+            // checked at its actual height; on a flat path the pitch eases
+            // back to eye level. Swimming and ladders keep the exact 3D angle.
             let v = Vec3::new(me.velocity.x, me.velocity.y, 0.0);
-            if v.length_squared() > 100.0 || face_yaw != me.yaw {
-                let ang = angles_from_dir(dest - me.eye);
-                Vec3::new(ang.x, view_yaw, 0.0)
+            let moving = v.length_squared() > 100.0 || face_yaw != me.yaw;
+            let pitch = if me.water > 0 || me.ladder {
+                angles_from_dir(dest - me.eye).x
             } else {
-                Vec3::new(0.0, view_yaw, 0.0)
-            }
+                let target = if let Some(c) = react {
+                    angles_from_dir(heard_aim(c) - me.eye).x
+                } else if !moving || (dest.z - me.pos.z).abs() <= FLAT_STEP {
+                    0.0
+                } else {
+                    angles_from_dir(dest - me.eye).x
+                };
+                let step = PITCH_RATE * dt;
+                me.pitch + (target - me.pitch).clamp(-step, step)
+            };
+            Vec3::new(pitch, view_yaw, 0.0)
         };
         // Corner view (or a gauss-jump aim yaw) changes only the command
         // angles: re-decompose the wish move so the body still travels along
@@ -836,6 +877,11 @@ impl Brain {
                 a.side = 0.0;
                 a.up = 0.0;
             }
+        }
+        // Keep combat's idle view in step with what we actually emit, so an
+        // engagement starts from the current aim instead of a stale angle.
+        if !combat_view || gauss_jump {
+            self.combat.sync_view(a.angles.truncate());
         }
         a
     }

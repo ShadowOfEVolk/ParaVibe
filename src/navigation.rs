@@ -834,6 +834,10 @@ pub struct Route {
     roam_scratch: ReachScratch,
     /// Smoothed recent movement direction (flat): prefer continuing forward.
     momentum: Vec3,
+    /// Set when the goal materially changed: the next route computation
+    /// bypasses the A* throttle, so a new goal replans immediately instead
+    /// of exploring aimlessly for up to ASTAR_MIN_INTERVAL.
+    replan: bool,
     /// Latched each steer call: the route's next segment is a learned jump
     /// edge and we are within jump-initiation range of its takeoff node.
     jump_pending: bool,
@@ -1148,6 +1152,7 @@ impl Route {
         };
         if goal_changed {
             self.clear_path();
+            self.replan = true;
         }
         self.last_goal = goal;
 
@@ -1163,13 +1168,34 @@ impl Route {
                 self.anchor = pos;
                 self.anchor_since = now;
             } else if now - self.anchor_since >= ORBIT_TIME {
-                self.anchor_since = now;
-                self.clear_path();
-                self.heading = Vec3::ZERO;
-                self.trail.clear();
-                self.last_astar = None;
-                self.ignore_goal_until = now + ORBIT_ESCAPE_TIME;
-                return self.explore(pos, None, longjump, now, geo);
+                let progressing =
+                    self.idx < self.path.len() && now - self.progress_since < WP_STALL_TIME;
+                let committed = goal.is_some()
+                    || self
+                        .roam_target
+                        .is_some_and(|_| now - self.roam_since < ORBIT_TIME);
+                if committed && progressing {
+                    // Progressing toward a live pursuit or fresh course:
+                    // re-arm the watch and keep the route; the waypoint-stall
+                    // check below still catches never-closing loops.
+                    self.anchor = pos;
+                    self.anchor_since = now;
+                } else {
+                    self.anchor_since = now;
+                    // A materially new destination survives the escape: only
+                    // the looped heading is discarded, not the course we
+                    // just chose.
+                    let fresh = self
+                        .roam_target
+                        .filter(|_| now - self.roam_since < ORBIT_TIME);
+                    self.clear_path();
+                    self.roam_target = fresh;
+                    self.heading = Vec3::ZERO;
+                    self.trail.clear();
+                    self.last_astar = None;
+                    self.ignore_goal_until = now + ORBIT_ESCAPE_TIME;
+                    return self.explore(pos, None, longjump, now, geo);
+                }
             }
         }
 
@@ -1221,12 +1247,13 @@ impl Route {
             // A* is expensive: run it at most 5 times per second. Between
             // runs keep exploring in the last heading instead of losing
             // direction.
-            if self
+            let throttled = self
                 .last_astar
-                .map_or(false, |t| now - t < ASTAR_MIN_INTERVAL)
-            {
+                .is_some_and(|t| now - t < ASTAR_MIN_INTERVAL);
+            if throttled && !self.replan {
                 return self.explore(pos, goal, longjump, now, geo);
             }
+            self.replan = false;
             self.last_astar = Some(now);
             self.astar_calls += 1;
             let Some(start) = graph.nearest_node(pos) else {
@@ -1303,9 +1330,13 @@ impl Route {
                 self.path[self.idx],
                 self.path[self.idx - 1],
             );
+            // Activity anywhere ahead on the remaining leg keeps the course:
+            // a witnessed fight beats dead-end avoidance.
+            let ahead = experience.activity(graph.nodes[self.path[self.idx] as usize].pos, now);
             if terminal.is_some_and(|id| {
                 let end = graph.nodes[id as usize].pos;
-                experience.activity(end, now) < DEAD_ACTIVITY_KEEP
+                ahead < DEAD_ACTIVITY_KEEP
+                    && experience.activity(end, now) < DEAD_ACTIVITY_KEEP
                     && geo
                         .trace(pos + Vec3::Z * 28.0, end + Vec3::Z * 28.0)
                         .fraction
@@ -1592,7 +1623,12 @@ impl Route {
                     }
                 }
             }
-            if linked && !visited_fresh && !reached && paced < DISTRICT_CAP {
+            // A target with witnessed fight activity stays committed until
+            // reached even when its node reads freshly visited (a bystander
+            // standing near the fight refreshes `last_visit`): patrol keeps
+            // moving toward recent fights instead of reversing away.
+            let fight = xp.activity(n.pos, now) >= DEAD_ACTIVITY_KEEP;
+            if linked && !reached && paced < DISTRICT_CAP && (fight || !visited_fresh) {
                 return Some(t);
             }
             // The paced-district escape only fires for a commitment that has
@@ -3458,5 +3494,191 @@ mod tests {
             !matches!(t, Some(n) if (1..=5).contains(&n)),
             "reacquired the dead corridor: {t:?}"
         );
+    }
+
+    /// Straight corridor: nodes on the x axis, mutual walk edges.
+    fn line_graph(xs: &[f32]) -> Graph {
+        let mut g = Graph::default();
+        let mut ids = Vec::new();
+        for &x in xs {
+            ids.push(g.node_or_create(Vec3::new(x, 0.0, 0.0), 0.0));
+        }
+        for w in ids.windows(2) {
+            g.add_edge(w[0], w[1], 0);
+            g.add_edge(w[1], w[0], 0);
+        }
+        g
+    }
+
+    #[test]
+    fn goal_change_replans_immediately_despite_throttle() {
+        let g = line_graph(&[0.0, 200.0, 400.0, 600.0, 800.0]);
+        let mut r = Route::default();
+        let wp1 = r.steer(
+            &g,
+            Vec3::ZERO,
+            Some(Vec3::new(600.0, 0.0, 0.0)),
+            false,
+            10.0,
+            &Flat,
+        );
+        assert_eq!(r.astar_calls, 1);
+        assert_eq!(wp1, Vec3::new(200.0, 0.0, 0.0));
+        // Goal moved beyond the change threshold inside the A* throttle
+        // window: the replan must not be deferred to the fallback heading.
+        let wp2 = r.steer(
+            &g,
+            Vec3::new(200.0, 0.0, 0.0),
+            Some(Vec3::new(800.0, 0.0, 0.0)),
+            false,
+            10.05,
+            &Flat,
+        );
+        assert_eq!(r.astar_calls, 2, "changed goal replans past the throttle");
+        assert_eq!(wp2, Vec3::new(400.0, 0.0, 0.0), "the new course is routed");
+    }
+
+    #[test]
+    fn roam_target_with_fight_activity_survives_fresh_visit() {
+        let g = line_graph(&[0.0, 300.0, 600.0]);
+        let mut g = g;
+        g.nodes[2].last_visit = 100.0;
+        let mut xp = crate::experience::Experience::default();
+        xp.sight(Vec3::new(300.0, 0.0, 0.0), g.nodes[2].pos, 99.5);
+        let mut r = Route::default();
+        r.roam_target = Some(2);
+        r.roam_since = 100.0;
+        assert_eq!(
+            r.roam_node(&g, 0, Vec3::new(40.0, 0.0, 0.0), 100.0, &xp, false),
+            Some(2),
+            "a fight-active target survives the fresh-visit flag"
+        );
+        let mut r2 = Route::default();
+        r2.roam_target = Some(2);
+        r2.roam_since = 100.0;
+        assert_ne!(
+            r2.roam_node(
+                &g,
+                0,
+                Vec3::new(40.0, 0.0, 0.0),
+                100.0,
+                &xp_default(),
+                false
+            ),
+            Some(2),
+            "without activity the fresh target is re-picked"
+        );
+    }
+
+    fn xp_default() -> crate::experience::Experience {
+        crate::experience::Experience::default()
+    }
+
+    #[test]
+    fn dead_end_turnback_respects_activity_ahead() {
+        let g = line_graph(&[0.0, 150.0, 300.0]);
+        assert!(dead_end_target(&g, 2), "premise: node 2 dead-ends");
+        let route = || Route {
+            path: vec![0, 1, 2],
+            idx: 2,
+            roam_dead: true,
+            dead_gate: 0.0,
+            last_goal: None,
+            ..Route::default()
+        };
+        let mut r = route();
+        assert_eq!(
+            r.steer_with_experience(
+                &g,
+                Vec3::new(150.0, 0.0, 0.0),
+                None,
+                false,
+                50.0,
+                &Flat,
+                &xp_default()
+            ),
+            Vec3::ZERO,
+            "empty dead end still turns back early"
+        );
+        let mut r2 = route();
+        let mut xp = crate::experience::Experience::default();
+        xp.sight(Vec3::new(150.0, 0.0, 0.0), g.nodes[2].pos, 49.5);
+        assert_eq!(
+            r2.steer_with_experience(
+                &g,
+                Vec3::new(150.0, 0.0, 0.0),
+                None,
+                false,
+                50.0,
+                &Flat,
+                &xp
+            ),
+            Vec3::new(300.0, 0.0, 0.0),
+            "activity ahead keeps the course"
+        );
+    }
+
+    #[test]
+    fn orbit_escape_keeps_a_freshly_committed_destination() {
+        let g = line_graph(&[0.0, 300.0]);
+        let mut r = Route {
+            has_pos: true,
+            last_pos: Vec3::new(160.0, 0.0, 0.0),
+            anchor: Vec3::new(150.0, 0.0, 0.0),
+            anchor_since: 50.0 - ORBIT_TIME,
+            path: vec![1],
+            idx: 0,
+            progress_wp: 1,
+            progress_best: 100.0,
+            progress_since: 40.0,
+            roam_target: Some(1),
+            roam_since: 49.0,
+            last_goal: None,
+            ..Route::default()
+        };
+        let _ = r.steer(&g, Vec3::new(150.0, 0.0, 0.0), None, false, 50.0, &Flat);
+        assert_eq!(
+            r.roam_target,
+            Some(1),
+            "fresh destination survives the escape"
+        );
+        assert_eq!(
+            r.ignore_goal_until,
+            50.0 + ORBIT_ESCAPE_TIME,
+            "the escape itself still fired"
+        );
+    }
+
+    #[test]
+    fn progressing_pursuit_is_not_orbit_suppressed() {
+        let g = line_graph(&[0.0, 300.0, 600.0, 900.0, 1200.0]);
+        let goal = Vec3::new(1200.0, 0.0, 0.0);
+        let mut r = Route {
+            has_pos: true,
+            last_pos: Vec3::new(160.0, 0.0, 0.0),
+            anchor: Vec3::new(150.0, 0.0, 0.0),
+            anchor_since: 50.0 - ORBIT_TIME,
+            path: vec![1, 2, 3],
+            idx: 1,
+            progress_wp: 2,
+            progress_best: -1.0,
+            progress_since: 50.0,
+            last_goal: Some(goal),
+            ..Route::default()
+        };
+        let wp = r.steer(
+            &g,
+            Vec3::new(150.0, 0.0, 0.0),
+            Some(goal),
+            false,
+            50.0,
+            &Flat,
+        );
+        assert_eq!(wp, Vec3::new(600.0, 0.0, 0.0), "pursuit keeps its waypoint");
+        assert_eq!(
+            r.ignore_goal_until, 0.0,
+            "no orbit escape while progressing"
+        );
+        assert_eq!(r.path.len(), 3, "the route stays intact");
     }
 }

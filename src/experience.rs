@@ -274,7 +274,7 @@ impl Experience {
     }
 
     /// Record a personally witnessed fight location in the bounded ring.
-    fn witness(&mut self, pos: Vec3, now: f32) {
+    pub(crate) fn witness(&mut self, pos: Vec3, now: f32) {
         if !finite(pos) || !now.is_finite() {
             return;
         }
@@ -450,7 +450,7 @@ impl Experience {
     }
 
     /// Personal recent-combat activity 0..1 around `pos`: witnessed fights
-    /// only (own fresh sightings, own damage), spread over the surrounding
+    /// only (sightings, audible gunfire, own damage), spread over the surrounding
     /// area so a nearby alternative approach also scores, fading linearly
     /// to zero over WITNESS_FADE_S. Fixed-ring lookup: no exp, no allocs.
     pub(crate) fn activity(&self, pos: Vec3, now: f32) -> f32 {
